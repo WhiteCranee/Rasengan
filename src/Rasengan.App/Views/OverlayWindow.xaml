@@ -10,8 +10,9 @@
         ResizeMode="NoResize"
         IsHitTestVisible="False">
     <Grid x:Name="RootGrid">
-        <!-- Subtle Mistral screen-edge privacy & activity aura -->
+        <!-- Subtle Mistral screen-edge privacy & activity aura (collapsed when idle to save VRAM/GPU blur passes) -->
         <Border x:Name="EdgeAuraBorder"
+                Visibility="Collapsed"
                 BorderThickness="3"
                 CornerRadius="6"
                 Opacity="0"
@@ -75,9 +76,6 @@
                             <GradientStop Color="#FF0052E6" Offset="1" />
                         </LinearGradientBrush>
                     </Path.Fill>
-                    <Path.Effect>
-                        <DropShadowEffect Color="#FF00D4FF" BlurRadius="10" ShadowDepth="0" Opacity="0.92" />
-                    </Path.Effect>
                 </Path>
                 <!-- Crisp MISTRAL pill badge so both cursors are unmistakable -->
                 <Border Canvas.Left="27"

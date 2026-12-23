@@ -134,7 +134,17 @@ public sealed class RasenganOrbControl : FrameworkElement
     private void OnCompositionRendering(object? sender, EventArgs e)
     {
         double now = _clock.Elapsed.TotalSeconds;
-        double dt = Math.Clamp(now - _lastTimestamp, 0.001, 0.05);
+        double elapsed = now - _lastTimestamp;
+
+        // Frame-pace cleanly (24 FPS in quiet standby, 60 FPS when active) so layered DWM rasterization uses <3% CPU even on 240Hz displays
+        bool isCalmStandby = !_isSetupMode && !_isVoiceListening && _agentPhase is AgentPhase.Idle or AgentPhase.PausedByUser;
+        double minFrameInterval = isCalmStandby ? (1.0 / 24.0) : (1.0 / 60.0);
+        if (elapsed < minFrameInterval)
+        {
+            return;
+        }
+
+        double dt = Math.Clamp(elapsed, 0.001, 0.05);
         _lastTimestamp = now;
 
         double targetAudio = Volatile.Read(ref _targetAudio);

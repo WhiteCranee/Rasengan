@@ -102,6 +102,11 @@ public partial class App : Application
                 _fileLogger?.Write($"Unhandled exception: {ex}");
             }
         };
+        TaskScheduler.UnobservedTaskException += (_, taskExArgs) =>
+        {
+            _fileLogger?.Write($"Background task exception recovered: {taskExArgs.Exception.GetBaseException().Message}");
+            taskExArgs.SetObserved();
+        };
 
         _commandBarWindow = new CommandBarWindow(_orchestrator, secretStore, ExitApplication);
         _commandBarWindow.Show();

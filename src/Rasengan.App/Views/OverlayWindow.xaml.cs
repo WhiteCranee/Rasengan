@@ -95,8 +95,24 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             AuraStop3.Color = c3;
             AuraGlowEffect.Color = c1;
 
+            if (active && EdgeAuraBorder.Visibility != Visibility.Visible)
+            {
+                EdgeAuraBorder.Visibility = Visibility.Visible;
+            }
+
             double targetOpacity = active ? (phase == AgentPhase.Acting ? 0.92 : 0.62) : 0.0;
             var anim = new DoubleAnimation(targetOpacity, TimeSpan.FromMilliseconds(220));
+            if (!active)
+            {
+                anim.Completed += (_, _) =>
+                {
+                    if (EdgeAuraBorder.Opacity <= 0.02)
+                    {
+                        EdgeAuraBorder.Visibility = Visibility.Collapsed;
+                    }
+                };
+            }
+
             EdgeAuraBorder.BeginAnimation(OpacityProperty, anim);
         });
     }

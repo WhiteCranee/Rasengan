@@ -340,6 +340,9 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 AgentPhase.Listening,
                 isPushToTalk ? "PUSH-TO-TALK — Speak now, release to send" : "LISTENING — Speak your command");
 
+            // Warm HTTP/2 TLS + TTS sockets AFTER trigger while user speaks so turn 1 never hits a cold-start stall!
+            _ = PrewarmConnectionsAsync(apiKey);
+
             ActivityLogged?.Invoke($"Activated ({triggerSource}) — listening live.");
 
             // Auto-disarm back to local standby if the user stays silent for 12s after activation (non-PTT)
