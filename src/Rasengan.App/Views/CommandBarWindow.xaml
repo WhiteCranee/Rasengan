@@ -475,11 +475,14 @@
                         Margin="0,0,0,9">
                     <StackPanel>
                         <DockPanel Margin="0,0,0,6">
-                            <TextBlock Text="Voice Activation (Local Wake-Word)"
-                                       Foreground="#FF7DD3FC"
-                                       FontWeight="SemiBold"
-                                       FontSize="11.5"
-                                       VerticalAlignment="Center" />
+                            <CheckBox x:Name="WakeWordEnabledCheck"
+                                      Content="Local Wake Word Enabled"
+                                      Foreground="#FF7DD3FC"
+                                      FontWeight="SemiBold"
+                                      FontSize="11.5"
+                                      VerticalAlignment="Center"
+                                      Checked="OnWakeWordCheckChanged"
+                                      Unchecked="OnWakeWordCheckChanged" />
                             <Button DockPanel.Dock="Right"
                                     Content="Push-to-Talk Now"
                                     Style="{StaticResource PillIconButton}"
@@ -492,7 +495,10 @@
                         <UniformGrid Columns="2" Margin="0,0,0,5">
                             <StackPanel Margin="0,0,6,0">
                                 <TextBlock Text="Activation Mode" Foreground="{StaticResource TextMutedBrush}" FontSize="10" Margin="0,0,0,2" />
-                                <ComboBox x:Name="ActivationModeCombo" Height="26" FontSize="11" />
+                                <ComboBox x:Name="ActivationModeCombo"
+                                          Height="26"
+                                          FontSize="11"
+                                          SelectionChanged="OnActivationModeSelectionChanged" />
                             </StackPanel>
                             <StackPanel Margin="6,0,0,0">
                                 <TextBlock Text="Local Wake Phrase" Foreground="{StaticResource TextMutedBrush}" FontSize="10" Margin="0,0,0,2" />

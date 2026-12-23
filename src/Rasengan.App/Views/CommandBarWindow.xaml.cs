@@ -34,6 +34,7 @@ public partial class CommandBarWindow : Window
     private readonly DispatcherTimer _captionFadeTimer;
     private bool _listeningPulseRunning;
     private bool _isSetupOrbExpanded;
+    private bool _syncingWakeUi;
 
     private IReadOnlyList<MonitorBounds> _monitors = Array.Empty<MonitorBounds>();
     private nint _hwnd;
@@ -146,6 +147,26 @@ public partial class CommandBarWindow : Window
             updated.VisibleInObs = visibleInObs;
             _orchestrator.UpdateSettings(updated);
             UpdateWindowClickThroughState();
+        });
+    }
+
+    public void SetWakeWordEnabledFromTray(bool enabled)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            RasenganSettings updated = _orchestrator.CurrentSettings;
+            updated.ActivationMode = enabled
+                ? VoiceActivationMode.WakeWordOnly
+                : VoiceActivationMode.PushToTalkOnly;
+            updated.HandsFreeVoiceEnabled = false;
+            _orchestrator.UpdateSettings(updated);
+            LoadSettingsIntoUi();
+
+            string phrase = string.IsNullOrWhiteSpace(updated.WakePhrase) ? "activate" : updated.WakePhrase;
+            ShowWhisperCaption(
+                enabled ? $"Wake word ON (\"{phrase}\")" : "Wake word OFF — hold Ctrl+Alt+Space to talk",
+                persistent: false,
+                shortDuration: true);
         });
     }
 
@@ -363,14 +384,24 @@ public partial class CommandBarWindow : Window
             .ToList();
         MonitorCombo.SelectedIndex = s.MonitorIndex >= 0 && s.MonitorIndex < _monitors.Count ? s.MonitorIndex : 0;
 
-        ActivationModeCombo.ItemsSource = new[]
+        _syncingWakeUi = true;
+        try
         {
-            VoiceActivationMode.WakeWordOnly,
-            VoiceActivationMode.PushToTalkOnly,
-            VoiceActivationMode.Continuous
-        };
-        ActivationModeCombo.SelectedItem = s.ActivationMode;
-        WakePhraseBox.Text = string.IsNullOrWhiteSpace(s.WakePhrase) ? "activate" : s.WakePhrase;
+            ActivationModeCombo.ItemsSource = new[]
+            {
+                VoiceActivationMode.WakeWordOnly,
+                VoiceActivationMode.PushToTalkOnly,
+                VoiceActivationMode.Continuous
+            };
+            ActivationModeCombo.SelectedItem = s.ActivationMode;
+            WakeWordEnabledCheck.IsChecked = s.ActivationMode == VoiceActivationMode.WakeWordOnly;
+            WakePhraseBox.Text = string.IsNullOrWhiteSpace(s.WakePhrase) ? "activate" : s.WakePhrase;
+            WakePhraseBox.IsEnabled = s.ActivationMode == VoiceActivationMode.WakeWordOnly;
+        }
+        finally
+        {
+            _syncingWakeUi = false;
+        }
 
         SubOnlyCheck.IsChecked = s.SubscriptionOnlyMode;
         MonthlyTokenCapBox.Text = s.LocalMonthlyTokenCap.ToString();
@@ -690,7 +721,16 @@ public partial class CommandBarWindow : Window
         var pttItem = new MenuItem { Header = "Push-to-Talk (Listen Once)" };
         pttItem.Click += (_, _) => _ = _orchestrator.TriggerManualListenOnceAsync();
 
-        var standbyItem = new MenuItem { Header = "Standby (Wake-Word Only)" };
+        string wakePhraseLabel = string.IsNullOrWhiteSpace(s.WakePhrase) ? "activate" : s.WakePhrase;
+        var wakeToggleItem = new MenuItem
+        {
+            Header = $"Wake Word (\"{wakePhraseLabel}\")",
+            IsCheckable = true,
+            IsChecked = s.ActivationMode == VoiceActivationMode.WakeWordOnly
+        };
+        wakeToggleItem.Click += (_, _) => SetWakeWordEnabledFromTray(wakeToggleItem.IsChecked);
+
+        var standbyItem = new MenuItem { Header = "Return to Standby" };
         standbyItem.Click += (_, _) => _ = _orchestrator.ArmStandbyAsync();
 
         var actItem = new MenuItem { Header = "Act Mode (Desktop Control)", IsCheckable = true, IsChecked = s.Mode == AgentMode.Act };
@@ -731,6 +771,7 @@ public partial class CommandBarWindow : Window
         quitItem.Click += (_, _) => _requestExit();
 
         menu.Items.Add(pttItem);
+        menu.Items.Add(wakeToggleItem);
         menu.Items.Add(standbyItem);
         menu.Items.Add(new Separator());
         menu.Items.Add(actItem);
@@ -1041,6 +1082,49 @@ public partial class CommandBarWindow : Window
         finally
         {
             TestConnectionBtn.IsEnabled = true;
+        }
+    }
+
+    private void OnWakeWordCheckChanged(object sender, RoutedEventArgs e)
+    {
+        if (_syncingWakeUi)
+        {
+            return;
+        }
+
+        _syncingWakeUi = true;
+        try
+        {
+            bool enabled = WakeWordEnabledCheck.IsChecked == true;
+            ActivationModeCombo.SelectedItem = enabled
+                ? VoiceActivationMode.WakeWordOnly
+                : VoiceActivationMode.PushToTalkOnly;
+            WakePhraseBox.IsEnabled = enabled;
+        }
+        finally
+        {
+            _syncingWakeUi = false;
+        }
+    }
+
+    private void OnActivationModeSelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (_syncingWakeUi)
+        {
+            return;
+        }
+
+        _syncingWakeUi = true;
+        try
+        {
+            bool isWake = ActivationModeCombo.SelectedItem is VoiceActivationMode mode &&
+                          mode == VoiceActivationMode.WakeWordOnly;
+            WakeWordEnabledCheck.IsChecked = isWake;
+            WakePhraseBox.IsEnabled = isWake;
+        }
+        finally
+        {
+            _syncingWakeUi = false;
         }
     }
 

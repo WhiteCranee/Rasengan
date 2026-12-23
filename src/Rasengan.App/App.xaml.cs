@@ -22,6 +22,8 @@ public partial class App : Application
 {
     private Mutex? _singleInstanceMutex;
     private NotifyIcon? _trayIcon;
+    private ToolStripMenuItem? _wakeWordTrayToggle;
+    private ToolStripMenuItem? _obsTrayToggle;
     private Icon? _generatedIcon;
     private GlobalOverrideHook? _globalHook;
     private DxgiScreenCapturer? _screenCapturer;
@@ -130,6 +132,8 @@ public partial class App : Application
             {
                 _globalHook.IsAgentActing = status.Phase is AgentPhase.Acting or AgentPhase.Thinking;
             }
+
+            UpdateTrayTooltip();
         };
 
         SetupSystemTray();
@@ -141,20 +145,34 @@ public partial class App : Application
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("Push-to-Talk (Listen Once)", null, (_, _) => _ = _orchestrator?.TriggerManualListenOnceAsync());
-        menu.Items.Add("Standby (Wake-Word Only)", null, (_, _) => _ = _orchestrator?.ArmStandbyAsync());
+
+        _wakeWordTrayToggle = new ToolStripMenuItem("Wake Word (\"activate\")")
+        {
+            CheckOnClick = true,
+            Checked = (_orchestrator?.CurrentSettings.ActivationMode ?? VoiceActivationMode.WakeWordOnly) == VoiceActivationMode.WakeWordOnly
+        };
+        _wakeWordTrayToggle.Click += (_, _) =>
+        {
+            bool enableWake = _wakeWordTrayToggle.Checked;
+            _commandBarWindow?.SetWakeWordEnabledFromTray(enableWake);
+            UpdateTrayTooltip();
+        };
+        menu.Items.Add(_wakeWordTrayToggle);
+
+        menu.Items.Add("Return to Standby", null, (_, _) => _ = _orchestrator?.ArmStandbyAsync());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Move Rasengan (Drag to Reposition)", null, (_, _) => _commandBarWindow?.EnableOneShotOrbMove());
         menu.Items.Add("Re-center Rasengan (Top Center)", null, (_, _) => _commandBarWindow?.RecenterOrb());
         menu.Items.Add("Quick Setup Guide (15s)…", null, (_, _) => _commandBarWindow?.OpenOnboardingGuide());
         menu.Items.Add("Settings & Sub Usage…", null, (_, _) => _commandBarWindow?.OpenSettingsPopover());
         menu.Items.Add(new ToolStripSeparator());
-        var obsToggle = new ToolStripMenuItem("Visible in OBS / Recordings")
+        _obsTrayToggle = new ToolStripMenuItem("Visible in OBS / Recordings")
         {
             CheckOnClick = true,
             Checked = _orchestrator?.CurrentSettings.VisibleInObs ?? true
         };
-        obsToggle.CheckedChanged += (_, _) => _commandBarWindow?.SetVisibleInObsFromTray(obsToggle.Checked);
-        menu.Items.Add(obsToggle);
+        _obsTrayToggle.Click += (_, _) => _commandBarWindow?.SetVisibleInObsFromTray(_obsTrayToggle.Checked);
+        menu.Items.Add(_obsTrayToggle);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Act Mode (Desktop Control)", null, (_, _) => _orchestrator?.SetMode(AgentMode.Act));
         menu.Items.Add("Guide Mode (Overlay Only)", null, (_, _) => _orchestrator?.SetMode(AgentMode.Guide));
@@ -165,14 +183,57 @@ public partial class App : Application
         menu.Items.Add("Emergency Stop (Ctrl+Shift+Esc)", null, (_, _) => _orchestrator?.EmergencyStop("Stopped from tray"));
         menu.Items.Add("Quit Rasengan", null, (_, _) => ExitApplication());
 
+        menu.Opening += (_, _) =>
+        {
+            RasenganSettings? s = _orchestrator?.CurrentSettings;
+            if (s is null)
+            {
+                return;
+            }
+
+            if (_wakeWordTrayToggle is not null)
+            {
+                string phrase = string.IsNullOrWhiteSpace(s.WakePhrase) ? "activate" : s.WakePhrase;
+                _wakeWordTrayToggle.Text = $"Wake Word (\"{phrase}\")";
+                _wakeWordTrayToggle.Checked = s.ActivationMode == VoiceActivationMode.WakeWordOnly;
+            }
+
+            if (_obsTrayToggle is not null)
+            {
+                _obsTrayToggle.Checked = s.VisibleInObs;
+            }
+        };
+
         _trayIcon = new NotifyIcon
         {
             Icon = _generatedIcon,
-            Text = "Rasengan — Wake: \"activate\" · Hold Ctrl+Alt+Space (PTT)",
             Visible = true,
             ContextMenuStrip = menu
         };
+        UpdateTrayTooltip();
         _trayIcon.DoubleClick += (_, _) => _commandBarWindow?.OpenSettingsPopover();
+    }
+
+    private void UpdateTrayTooltip()
+    {
+        if (_trayIcon is null || _orchestrator is null)
+        {
+            return;
+        }
+
+        RasenganSettings s = _orchestrator.CurrentSettings;
+        string phrase = string.IsNullOrWhiteSpace(s.WakePhrase) ? "activate" : s.WakePhrase;
+        string tip = s.ActivationMode switch
+        {
+            VoiceActivationMode.WakeWordOnly => $"Rasengan — Wake: \"{phrase}\" · PTT: Ctrl+Alt+Space",
+            VoiceActivationMode.PushToTalkOnly => "Rasengan — Wake Word OFF · PTT: Ctrl+Alt+Space",
+            _ => "Rasengan — Continuous Listening"
+        };
+        string clamped = tip.Length <= 63 ? tip : tip[..63];
+        if (!string.Equals(_trayIcon.Text, clamped, StringComparison.Ordinal))
+        {
+            _trayIcon.Text = clamped;
+        }
     }
 
     private static Icon CreateMistralTrayIcon()
