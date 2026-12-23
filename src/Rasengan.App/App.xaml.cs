@@ -195,6 +195,7 @@ public partial class App : Application
         menu.Items.Add(_continuousTrayItem);
 
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Show / Bring Rasengan to Front", null, (_, _) => _commandBarWindow?.BringOrbToFront());
         menu.Items.Add("Move Rasengan (Drag to Reposition)", null, (_, _) => _commandBarWindow?.EnableOneShotOrbMove());
         menu.Items.Add("Re-center Rasengan (Top Center)", null, (_, _) => _commandBarWindow?.RecenterOrb());
         menu.Items.Add("Quick Setup Guide (15s)…", null, (_, _) => _commandBarWindow?.OpenOnboardingGuide());
@@ -255,7 +256,11 @@ public partial class App : Application
             ContextMenuStrip = menu
         };
         UpdateTrayTooltip();
-        _trayIcon.DoubleClick += (_, _) => _commandBarWindow?.OpenSettingsPopover();
+        _trayIcon.DoubleClick += (_, _) =>
+        {
+            _commandBarWindow?.BringOrbToFront();
+            _commandBarWindow?.OpenSettingsPopover();
+        };
     }
 
     private void UpdateTrayTooltip()
@@ -325,6 +330,7 @@ public partial class App : Application
         Dispatcher.Invoke(() =>
         {
             _globalHook?.Dispose();
+            _commandBarWindow?.PrepareForExit();
             _commandBarWindow?.DetachEvents();
 
             if (_trayIcon is not null)

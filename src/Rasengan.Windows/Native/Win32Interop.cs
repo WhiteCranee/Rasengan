@@ -12,6 +12,7 @@ public static class Win32Interop
     public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
 
     public const int GWL_EXSTYLE = -20;
+    public const int WS_EX_TOPMOST = 0x00000008;
     public const int WS_EX_TRANSPARENT = 0x00000020;
     public const int WS_EX_TOOLWINDOW = 0x00000080;
     public const int WS_EX_LAYERED = 0x00080000;
@@ -62,12 +63,16 @@ public static class Win32Interop
 
     public const int SW_RESTORE = 9;
     public const uint GA_ROOT = 2;
+    public const uint GW_HWNDPREV = 3;
     public const uint MONITOR_DEFAULTTONEAREST = 2;
     public static readonly nint HWND_TOPMOST = new(-1);
+    public static readonly nint HWND_NOTOPMOST = new(-2);
     public const uint SWP_NOSIZE = 0x0001;
     public const uint SWP_NOMOVE = 0x0002;
     public const uint SWP_NOZORDER = 0x0004;
+    public const uint SWP_NOREDRAW = 0x0008;
     public const uint SWP_NOACTIVATE = 0x0010;
+    public const uint SWP_FRAMECHANGED = 0x0020;
     public const uint SWP_SHOWWINDOW = 0x0040;
 
     public delegate nint LowLevelHookProc(int nCode, nint wParam, nint lParam);
@@ -255,6 +260,9 @@ public static class Win32Interop
     public static extern bool SetWindowPos(nint hWnd, nint hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
     [DllImport("user32.dll")]
+    public static extern nint GetWindow(nint hWnd, uint uCmd);
+
+    [DllImport("user32.dll")]
     public static extern nint MonitorFromPoint(POINT pt, uint dwFlags);
 
     [DllImport("shcore.dll")]
@@ -301,7 +309,7 @@ public static class Win32Interop
         }
 
         int exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
-        exStyle |= WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+        exStyle |= WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST;
         if (clickThrough)
         {
             exStyle |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
@@ -312,5 +320,77 @@ public static class Win32Interop
         }
 
         SetWindowLong(hwnd, GWL_EXSTYLE, exStyle);
+
+        // Critical: commit extended style changes AND re-assert HWND_TOPMOST so DWM never demotes
+        // the floating orb behind normal application windows after style transitions!
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+
+    /// <summary>
+    /// Detects the notorious Windows 10/11 DWM z-band desync where a TopMost layered window still has
+    /// WS_EX_TOPMOST set in its style bits, yet sits BEHIND regular non-topmost apps (Firefox/Discord/Electron).
+    /// </summary>
+    public static bool IsCoveredByNonTopmostWindow(nint hwnd)
+    {
+        if (hwnd == nint.Zero || !IsWindowVisible(hwnd))
+        {
+            return false;
+        }
+
+        nint cur = GetWindow(hwnd, GW_HWNDPREV);
+        int guard = 0;
+        while (cur != nint.Zero && guard++ < 64)
+        {
+            if (IsWindowVisible(cur) && !IsIconic(cur))
+            {
+                int ex = GetWindowLong(cur, GWL_EXSTYLE);
+                if ((ex & WS_EX_TOPMOST) == 0)
+                {
+                    if (GetWindowRect(cur, out RECT r) && (r.Right - r.Left) > 8 && (r.Bottom - r.Top) > 8)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            cur = GetWindow(cur, GW_HWNDPREV);
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Unconditionally keeps a floating overlay window in the true OS TopMost z-band without ever stealing focus.
+    /// When DWM desyncs WS_EX_TOPMOST below normal windows, cycles NOTOPMOST -> TOPMOST to force kernel re-promotion.
+    /// </summary>
+    public static void EnsureTopMostNoActivate(nint hwnd, bool force = false)
+    {
+        if (hwnd == nint.Zero)
+        {
+            return;
+        }
+
+        bool desynced = IsCoveredByNonTopmostWindow(hwnd);
+        int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+        bool missingFlag = (ex & WS_EX_TOPMOST) == 0;
+
+        if (!force && !desynced && !missingFlag)
+        {
+            return;
+        }
+
+        if (desynced)
+        {
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+        }
+
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }

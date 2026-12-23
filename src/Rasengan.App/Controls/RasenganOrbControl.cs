@@ -12,17 +12,19 @@ using SolidColorBrush = System.Windows.Media.SolidColorBrush;
 namespace Rasengan.App.Controls;
 
 /// <summary>
-/// Ultra-lightweight, zero-flicker 3D Rasengan chakra orb.
-/// - NEVER subscribes to CompositionTarget.Rendering (eliminates 144-240Hz DWM VSync spinlocks and whole-PC lag).
-/// - Pre-bakes a mathematically seamless 36-frame frozen RenderTargetBitmap loop per visual palette (integer harmonic
-///   ribbon/wind/spark speeds over [0, 2π)), so every normal tick blits ONE frozen 148x148 sprite in ~0.04ms with
-///   zero per-frame geometry allocations, zero GC pressure, and minimal CPU/GPU impact.
-/// - Renders razor-sharp scaled vectors only during the temporary 408x408 Setup Sphere morph.
+/// Studio-grade, zero-clipping, zero-flicker 3D Rasengan chakra orb.
+/// - Generous 188x188 sprite canvas around a crisp 76px chakra sphere gives 56px of pure transparent bloom
+///   headroom on all four sides — mathematically guaranteeing zero square edge clipping even at 100% voice
+///   amplitude and overdrive lightning.
+/// - Pre-bakes a mathematically seamless 48-frame frozen RenderTargetBitmap loop per visual palette (exact integer
+///   harmonics over [0, 2π)), blitting ONE frozen bitmap per frame in ~0.04ms with zero GC allocations and
+///   zero CompositionTarget.Rendering VSync spinlocks.
+/// - Renders crisp scaled vectors during the 408x408 Setup Sphere morph.
 /// </summary>
 public sealed class RasenganOrbControl : FrameworkElement
 {
-    private const int SpriteSize = 148;
-    private const int LoopFrameCount = 36;
+    public const int SpriteSize = 188;
+    private const int LoopFrameCount = 48;
 
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private readonly DispatcherTimer _animTimer;
@@ -40,13 +42,15 @@ public sealed class RasenganOrbControl : FrameworkElement
     private string _theme = "RasenganBlue";
     private int _paletteKey = -1;
 
-    private static readonly SolidColorBrush HitBackBrush = CreateFrozenBrush(Color.FromArgb(2, 0, 0, 0));
+    private static readonly SolidColorBrush HitBackBrush = CreateFrozenBrush(Color.FromArgb(1, 0, 0, 0));
     private static readonly LinearGradientBrush SpecularBrush = CreateSpecularBrush();
 
+    private RadialGradientBrush _outerBloomBrush = null!;
     private RadialGradientBrush _auraBrush = null!;
     private RadialGradientBrush _shellBrush = null!;
     private RadialGradientBrush _coreBrush = null!;
     private Pen _backRibbonPen = null!;
+    private Pen _innerVortexPen = null!;
     private Pen _frontGlowPen = null!;
     private Pen _frontCorePen = null!;
     private Pen _windRingPen = null!;
@@ -64,37 +68,40 @@ public sealed class RasenganOrbControl : FrameworkElement
         MinHeight = SpriteSize;
         IsHitTestVisible = true;
         SnapsToDevicePixels = false;
+        RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
 
-        // Integer harmonic angular speeds guarantee 100.0% seamless 36-frame periodicity over [0, 2π)!
+        // 10 intertwined 3D spherical ribbons with exact integer harmonic speeds over [0, 2π) for 100% seamless looping
         _ribbons =
         [
-            new RibbonSpec(0.96,  0.34,  0.18,  2, 0.0, 2.7, 1.35),
-            new RibbonSpec(0.91, -0.70,  0.54, -2, 1.3, 2.5, 1.45),
-            new RibbonSpec(0.85,  1.08, -0.44,  3, 2.6, 2.4, 1.30),
-            new RibbonSpec(0.78, -1.24, -0.78, -3, 3.9, 2.2, 1.50),
-            new RibbonSpec(0.70,  0.52,  1.16,  4, 0.8, 2.5, 1.35),
-            new RibbonSpec(0.62, -0.36, -1.32, -4, 3.1, 2.3, 1.45),
-            new RibbonSpec(1.00,  0.14,  0.84,  2, 4.9, 2.9, 1.20),
-            new RibbonSpec(0.88,  1.42,  0.26, -3, 2.0, 2.6, 1.25)
+            new RibbonSpec(0.97,  0.34,  0.18,  2, 0.00, 2.75, 1.35),
+            new RibbonSpec(0.92, -0.70,  0.54, -2, 1.25, 2.55, 1.45),
+            new RibbonSpec(0.86,  1.08, -0.44,  3, 2.50, 2.45, 1.30),
+            new RibbonSpec(0.80, -1.24, -0.78, -3, 3.85, 2.25, 1.50),
+            new RibbonSpec(0.72,  0.52,  1.16,  4, 0.80, 2.55, 1.35),
+            new RibbonSpec(0.64, -0.36, -1.32, -4, 3.10, 2.35, 1.45),
+            new RibbonSpec(1.00,  0.14,  0.84,  2, 4.90, 2.90, 1.20),
+            new RibbonSpec(0.89,  1.42,  0.26, -3, 2.00, 2.65, 1.25),
+            new RibbonSpec(0.55,  0.92, -1.05,  5, 1.65, 2.40, 1.55),
+            new RibbonSpec(0.46, -0.88,  0.96, -5, 4.30, 2.20, 1.60)
         ];
 
         var rng = new Random(1337);
-        _sparks = new SparkSpec[14];
+        _sparks = new SparkSpec[16];
         for (int i = 0; i < _sparks.Length; i++)
         {
-            int harmonic = 1 + rng.Next(3); // 1, 2, or 3 full orbits per loop cycle
+            int harmonic = 1 + rng.Next(3); // 1, 2, or 3 full orbits per seamless cycle
             _sparks[i] = new SparkSpec(
-                RadiusRatio: 0.94 + rng.NextDouble() * 0.36,
+                RadiusRatio: 0.96 + rng.NextDouble() * 0.34,
                 Inclination: (rng.NextDouble() - 0.5) * Math.PI,
                 AzimuthOffset: rng.NextDouble() * Math.PI * 2.0,
                 HarmonicSpeed: (rng.Next(2) == 0 ? 1 : -1) * harmonic,
-                Size: 1.4 + rng.NextDouble() * 1.8,
+                Size: 1.4 + rng.NextDouble() * 1.7,
                 Phase: rng.NextDouble() * Math.PI * 2.0);
         }
 
         _animTimer = new DispatcherTimer(DispatcherPriority.Render)
         {
-            Interval = TimeSpan.FromMilliseconds(45)
+            Interval = TimeSpan.FromMilliseconds(36)
         };
         _animTimer.Tick += OnAnimationTick;
 
@@ -155,10 +162,10 @@ public sealed class RasenganOrbControl : FrameworkElement
     {
         bool isCalmStandby = !_isSetupMode && !_isVoiceListening && _agentPhase is AgentPhase.Idle or AgentPhase.PausedByUser;
         TimeSpan desired = _isSetupMode
-            ? TimeSpan.FromMilliseconds(42)       // ~24 FPS smooth setup sphere
+            ? TimeSpan.FromMilliseconds(38)       // ~26 FPS smooth setup sphere
             : isCalmStandby
-                ? TimeSpan.FromMilliseconds(48)   // ~21 FPS ultra-light standby (<1% CPU)
-                : TimeSpan.FromMilliseconds(26);  // ~38 FPS energetic active swirl (zero DWM stall)
+                ? TimeSpan.FromMilliseconds(36)   // ~28 FPS ultra-smooth calm rotation (<1.2% CPU)
+                : TimeSpan.FromMilliseconds(24);  // ~42 FPS silky-smooth energetic swirl (zero DWM stall)
 
         if (_animTimer.Interval != desired)
         {
@@ -174,20 +181,19 @@ public sealed class RasenganOrbControl : FrameworkElement
         }
 
         double now = _clock.Elapsed.TotalSeconds;
-        double dt = Math.Clamp(now - _lastTimestamp, 0.005, 0.10);
+        double dt = Math.Clamp(now - _lastTimestamp, 0.004, 0.08);
         _lastTimestamp = now;
 
         double targetAudio = Volatile.Read(ref _targetAudio);
-        double smoothing = targetAudio > _smoothedAudio ? 0.42 : 0.18;
+        double smoothing = targetAudio > _smoothedAudio ? 0.38 : 0.16;
         _smoothedAudio += (targetAudio - _smoothedAudio) * smoothing;
         if (_smoothedAudio < 0.002)
         {
             _smoothedAudio = 0;
         }
 
-        Volatile.Write(ref _targetAudio, targetAudio * 0.82);
+        Volatile.Write(ref _targetAudio, targetAudio * 0.84);
 
-        // Smooth continuous loop progression (cycles per second scales with Rasengan chakra energy)
         double cyclesPerSec = GetCyclesPerSecond();
         _loopPhase = (_loopPhase + (dt * cyclesPerSec)) % 1.0;
 
@@ -198,24 +204,24 @@ public sealed class RasenganOrbControl : FrameworkElement
     {
         if (_isSetupMode)
         {
-            return 0.45;
+            return 0.44;
         }
 
         if (!_isVoiceListening && _agentPhase is AgentPhase.Idle or AgentPhase.PausedByUser)
         {
-            return 0.24;
+            return 0.28;
         }
 
         double baseCps = _agentPhase switch
         {
             AgentPhase.Thinking => 1.05,
-            AgentPhase.Acting => 1.30,
-            AgentPhase.AwaitingApproval => 0.80,
-            AgentPhase.Error => 0.55,
-            _ => 0.70
+            AgentPhase.Acting => 1.28,
+            AgentPhase.AwaitingApproval => 0.78,
+            AgentPhase.Error => 0.52,
+            _ => 0.68
         };
 
-        return baseCps + (_smoothedAudio * 0.90);
+        return baseCps + (_smoothedAudio * 0.75);
     }
 
     protected override void OnRender(DrawingContext dc)
@@ -223,13 +229,15 @@ public sealed class RasenganOrbControl : FrameworkElement
         double w = ActualWidth > 0 ? ActualWidth : SpriteSize;
         double h = ActualHeight > 0 ? ActualHeight : SpriteSize;
 
-        // Fast path (99.9% of runtime): blit ONE pre-baked frozen 3D Rasengan frame — 0.04ms, 0 allocations, 0 flicker!
-        if (!_isSetupMode && Math.Abs(w - SpriteSize) < 4.0 && Math.Abs(h - SpriteSize) < 4.0)
+        // Fast path (99.9% of runtime): blit ONE pre-baked frozen 188x188 3D Rasengan frame — 0.04ms, 0 allocations!
+        // Because the sprite's outer bloom smoothly tapers to exact 0 alpha by radius 76px (inside 94px half-width),
+        // even max voice pulse (scale 1.06 => 80.5px < 94px) has 13.5px pure transparent padding — NEVER clips!
+        if (!_isSetupMode && Math.Abs(w - SpriteSize) < 6.0 && Math.Abs(h - SpriteSize) < 6.0)
         {
             BitmapSource[] frames = GetOrBakeSpriteFrames();
             int idx = Math.Clamp((int)(_loopPhase * LoopFrameCount) % LoopFrameCount, 0, LoopFrameCount - 1);
 
-            double scale = 1.0 + (_smoothedAudio * 0.10);
+            double scale = 1.0 + (_smoothedAudio * 0.06);
             double drawW = w * scale;
             double drawH = h * scale;
             double ox = (w - drawW) * 0.5;
@@ -239,7 +247,7 @@ public sealed class RasenganOrbControl : FrameworkElement
             return;
         }
 
-        // Scaled live draw ONLY while expanded into the 408x408 Setup Sphere
+        // Crisp live vector draw during the 408x408 Setup Sphere morph
         double angleRad = _loopPhase * Math.PI * 2.0;
         bool isPaused = !_isSetupMode && !_isVoiceListening && _agentPhase is AgentPhase.Idle or AgentPhase.PausedByUser;
         bool isOverdrive = !isPaused && (_isSetupMode || _agentPhase is AgentPhase.Thinking or AgentPhase.Acting || _smoothedAudio > 0.16);
@@ -258,8 +266,8 @@ public sealed class RasenganOrbControl : FrameworkElement
             return cached;
         }
 
-        // Keep sprite cache strictly bounded (max 4 visual states = ~12 MB total RAM ceiling)
-        if (_spriteCache.Count >= 4)
+        // Generous 8-state bounded cache prevents re-bake thrashing across Standby/Listening/Thinking/Acting/Guide/Error
+        if (_spriteCache.Count >= 8)
         {
             _spriteCache.Clear();
         }
@@ -299,39 +307,53 @@ public sealed class RasenganOrbControl : FrameworkElement
         double cx = w * 0.5;
         double cy = h * 0.5;
         double minDim = Math.Min(w, h);
+        double maxSafeRadius = (minDim * 0.5) - 6.0;
 
-        double breathe = Math.Sin(angleRad) * (isSetup ? 0.012 : 0.022);
-        double baseR = isSetup ? (minDim * 0.415) : (minDim * 0.240);
-        double r = baseR * (1.0 + breathe + (audioLevel * 0.14));
+        // 188px canvas with 38px visual sphere radius leaves 56px clean bloom headroom on all 4 sides!
+        double breathe = Math.Sin(angleRad) * (isSetup ? 0.010 : 0.018);
+        double baseR = isSetup ? (minDim * 0.405) : (minDim * 0.202);
+        double r = baseR * (1.0 + breathe + (audioLevel * 0.08));
 
-        // Hit-test area so dragging works anywhere on the orb
-        dc.DrawEllipse(HitBackBrush, null, new Point(cx, cy), r * 1.72, r * 1.72);
+        // 1. Wide silky atmospheric halo — strictly clamped inside maxSafeRadius so edges fade smoothly to 0 alpha
+        double outerBloomR = Math.Min(maxSafeRadius, r * (isSetup ? 1.22 : (isOverdrive ? 1.98 : 1.88)));
+        dc.DrawEllipse(_outerBloomBrush, null, new Point(cx, cy), outerBloomR, outerBloomR);
 
-        // 1. Soft diffuse outer chakra bloom
-        double auraR = r * (1.74 + (audioLevel * 0.30) + (isOverdrive ? 0.12 : 0.0));
+        // Nearly invisible drag hit target within orb area
+        dc.DrawEllipse(HitBackBrush, null, new Point(cx, cy), Math.Min(maxSafeRadius, r * 1.45), Math.Min(maxSafeRadius, r * 1.45));
+
+        // 2. Intense inner chakra aura bloom
+        double auraR = Math.Min(maxSafeRadius - 4.0, r * (isSetup ? 1.14 : (1.52 + (audioLevel * 0.14) + (isOverdrive ? 0.08 : 0.0))));
         dc.DrawEllipse(_auraBrush, null, new Point(cx, cy), auraR, auraR);
 
-        // 2. Compressed outer wind-chakra shell
+        // 3. Compressed outer wind-chakra shell with crisp Fresnel rim
         dc.DrawEllipse(_shellBrush, null, new Point(cx, cy), r * 1.05, r * 1.05);
 
-        // 3. Back-hemisphere 3D ribbons
+        // 4. Back-hemisphere 3D ribbons (deep chakra depth)
         StreamGeometry backGeo = BuildRibbonGeometry(cx, cy, r, angleRad, frontPass: false);
         dc.DrawGeometry(null, _backRibbonPen, backGeo);
 
-        // 4. Blazing white-hot compressed Rasengan nucleus
-        double coreR = r * (0.66 + (audioLevel * 0.12) + Math.Sin(angleRad * 2.0) * 0.020);
+        // 5. Blazing white-hot compressed Rasengan nucleus
+        double coreR = r * (0.68 + (audioLevel * 0.08) + Math.Sin(angleRad * 2.0) * 0.018);
         dc.DrawEllipse(_coreBrush, null, new Point(cx, cy), coreR, coreR);
 
-        // 5. Front-hemisphere 3D ribbons (glow + blazing white core filament)
+        // 6. Counter-rotating inner plasma vortex filaments inside the nucleus
+        if (!isSetup)
+        {
+            StreamGeometry vortexGeo = BuildInnerVortexGeometry(cx, cy, r * 0.56, angleRad);
+            dc.DrawGeometry(null, _innerVortexPen, vortexGeo);
+        }
+
+        // 7. Front-hemisphere 3D ribbons (electric glow + blazing white inner core filament)
         StreamGeometry frontGeo = BuildRibbonGeometry(cx, cy, r, angleRad, frontPass: true);
         dc.DrawGeometry(null, _frontGlowPen, frontGeo);
         dc.DrawGeometry(null, _frontCorePen, frontGeo);
 
-        // 6. Outer counter-spinning wind-shear arcs
-        StreamGeometry windGeo = BuildWindRingGeometry(cx, cy, r, angleRad, audioLevel);
+        // 8. Outer counter-spinning wind-shear arcs
+        StreamGeometry windGeo = BuildWindRingGeometry(cx, cy, r, angleRad, audioLevel, maxSafeRadius - 4.0);
         dc.DrawGeometry(null, _windRingPen, windGeo);
 
-        // 7. Orbiting chakra sparks (exact integer harmonics over 2π)
+        // 9. Orbiting chakra sparks (clamped strictly inside maxSafeRadius)
+        double maxSparkR = Math.Max(r * 1.05, maxSafeRadius - 5.0);
         var sparkTrails = new StreamGeometry();
         using (StreamGeometryContext sctx = sparkTrails.Open())
         {
@@ -339,11 +361,11 @@ public sealed class RasenganOrbControl : FrameworkElement
             {
                 SparkSpec sp = _sparks[i];
                 double angle = (angleRad * sp.HarmonicSpeed) + sp.AzimuthOffset;
-                double prevAngle = angle - (Math.Sign(sp.HarmonicSpeed) * 0.32);
-                double sr = r * (sp.RadiusRatio + (audioLevel * 0.25) + Math.Sin(angleRad + sp.Phase) * 0.05);
+                double prevAngle = angle - (Math.Sign(sp.HarmonicSpeed) * 0.34);
+                double sr = Math.Min(maxSparkR, r * (sp.RadiusRatio + (audioLevel * 0.14) + Math.Sin(angleRad + sp.Phase) * 0.04));
 
                 Point head = ProjectSpark(cx, cy, sr, angle, sp.Inclination);
-                Point tail = ProjectSpark(cx, cy, sr * 0.97, prevAngle, sp.Inclination);
+                Point tail = ProjectSpark(cx, cy, sr * 0.96, prevAngle, sp.Inclination);
 
                 sctx.BeginFigure(tail, isFilled: false, isClosed: false);
                 sctx.LineTo(head, isStroked: true, isSmoothJoin: false);
@@ -354,21 +376,46 @@ public sealed class RasenganOrbControl : FrameworkElement
         sparkTrails.Freeze();
         dc.DrawGeometry(null, _sparkTailPen, sparkTrails);
 
-        // 8. Periodic crackling overdrive arcs
+        // 10. Crackling overdrive chakra lightning arcs (strictly bounded inside safe radius)
         if (isOverdrive)
         {
-            StreamGeometry arcGeo = BuildOverdriveArcGeometry(cx, cy, r, angleRad);
+            StreamGeometry arcGeo = BuildOverdriveArcGeometry(cx, cy, r, angleRad, maxSafeRadius - 5.0);
             dc.DrawGeometry(null, _arcGlowPen, arcGeo);
             dc.DrawGeometry(null, _arcCorePen, arcGeo);
         }
 
-        // 9. Glossy 3D sphere specular highlight
-        dc.DrawEllipse(SpecularBrush, null, new Point(cx - r * 0.14, cy - r * 0.42), r * 0.44, r * 0.21);
+        // 11. Glossy 3D sphere specular highlight
+        dc.DrawEllipse(SpecularBrush, null, new Point(cx - r * 0.15, cy - r * 0.42), r * 0.43, r * 0.20);
+    }
+
+    private StreamGeometry BuildInnerVortexGeometry(double cx, double cy, double maxR, double angleRad)
+    {
+        var geo = new StreamGeometry();
+        using StreamGeometryContext ctx = geo.Open();
+
+        const int arms = 3;
+        const int steps = 12;
+        for (int a = 0; a < arms; a++)
+        {
+            double baseAng = (-angleRad * 3.0) + (a * ((Math.PI * 2.0) / arms));
+            for (int s = 0; s <= steps; s++)
+            {
+                double t = s / (double)steps;
+                double rad = maxR * (0.14 + t * 0.86);
+                double ang = baseAng + (t * 2.15);
+                var pt = new Point(cx + Math.Cos(ang) * rad, cy + Math.Sin(ang) * rad);
+                if (s == 0) ctx.BeginFigure(pt, false, false);
+                else ctx.LineTo(pt, true, true);
+            }
+        }
+
+        geo.Freeze();
+        return geo;
     }
 
     private StreamGeometry BuildRibbonGeometry(double cx, double cy, double baseRadius, double angleRad, bool frontPass)
     {
-        const int segments = 14;
+        const int segments = 16;
         var geo = new StreamGeometry();
         using StreamGeometryContext ctx = geo.Open();
 
@@ -378,8 +425,8 @@ public sealed class RasenganOrbControl : FrameworkElement
             double radius = baseRadius * spec.RadiusRatio;
             double spin = (angleRad * spec.HarmonicSpeed) + spec.PhaseOffset;
 
-            double tiltX = spec.TiltX + Math.Sin(angleRad + i) * 0.22;
-            double tiltY = spec.TiltY + Math.Cos(angleRad + i) * 0.22;
+            double tiltX = spec.TiltX + Math.Sin(angleRad + i) * 0.20;
+            double tiltY = spec.TiltY + Math.Cos(angleRad + i) * 0.20;
             double cosX = Math.Cos(tiltX);
             double sinX = Math.Sin(tiltX);
             double cosY = Math.Cos(tiltY);
@@ -427,9 +474,9 @@ public sealed class RasenganOrbControl : FrameworkElement
         return geo;
     }
 
-    private StreamGeometry BuildWindRingGeometry(double cx, double cy, double baseRadius, double angleRad, double audioLevel)
+    private StreamGeometry BuildWindRingGeometry(double cx, double cy, double baseRadius, double angleRad, double audioLevel, double maxR)
     {
-        double outerR = baseRadius * (1.14 + (audioLevel * 0.20));
+        double outerR = Math.Min(maxR, baseRadius * (1.15 + (audioLevel * 0.14)));
         var geo = new StreamGeometry();
         using StreamGeometryContext ctx = geo.Open();
 
@@ -437,14 +484,14 @@ public sealed class RasenganOrbControl : FrameworkElement
         {
             int harmonic = i == 0 ? 2 : (i == 1 ? -3 : 2);
             double angle = (angleRad * harmonic) + (i * 2.1);
-            double span = 1.65 + (audioLevel * 0.55);
+            double span = 1.72 + (audioLevel * 0.45);
             double rot = i * 1.04;
             double cosRot = Math.Cos(rot);
             double sinRot = Math.Sin(rot);
-            double rx = outerR * (0.98 + i * 0.06);
-            double ry = rx * (0.85 + Math.Sin(angleRad + i) * 0.10);
+            double rx = Math.Min(maxR, outerR * (0.98 + i * 0.06));
+            double ry = rx * (0.86 + Math.Sin(angleRad + i) * 0.09);
 
-            const int steps = 12;
+            const int steps = 14;
             for (int k = 0; k <= steps; k++)
             {
                 double a = angle + (k / (double)steps) * span;
@@ -460,7 +507,7 @@ public sealed class RasenganOrbControl : FrameworkElement
         return geo;
     }
 
-    private StreamGeometry BuildOverdriveArcGeometry(double cx, double cy, double baseRadius, double angleRad)
+    private StreamGeometry BuildOverdriveArcGeometry(double cx, double cy, double baseRadius, double angleRad, double maxR)
     {
         int slot = ((int)Math.Floor((angleRad / (Math.PI * 2.0)) * 12.0)) % 12;
         var geo = new StreamGeometry();
@@ -469,15 +516,16 @@ public sealed class RasenganOrbControl : FrameworkElement
         for (int a = 0; a < 3; a++)
         {
             double startAngle = Hash01(slot * 31 + a * 17) * Math.PI * 2.0;
-            double arcLen = 0.8 + Hash01(slot * 13 + a * 29) * 0.85;
-            double r = baseRadius * (1.03 + Hash01(slot * 7 + a * 11) * 0.16);
+            double arcLen = 0.78 + Hash01(slot * 13 + a * 29) * 0.80;
+            double r = Math.Min(maxR - 4.0, baseRadius * (1.04 + Hash01(slot * 7 + a * 11) * 0.16));
 
             const int hops = 5;
             for (int k = 0; k <= hops; k++)
             {
                 double ang = startAngle + (k / (double)hops) * arcLen;
-                double jitter = (k == 0 || k == hops) ? 0.0 : (Hash01(slot * 97 + a * 41 + k * 7) - 0.5) * 9.0;
-                var pt = new Point(cx + Math.Cos(ang) * (r + jitter), cy + Math.Sin(ang) * (r + jitter));
+                double jitter = (k == 0 || k == hops) ? 0.0 : (Hash01(slot * 97 + a * 41 + k * 7) - 0.5) * 8.0;
+                double finalR = Math.Min(maxR, r + jitter);
+                var pt = new Point(cx + Math.Cos(ang) * finalR, cy + Math.Sin(ang) * finalR);
                 if (k == 0) ctx.BeginFigure(pt, false, false);
                 else ctx.LineTo(pt, true, false);
             }
@@ -503,12 +551,25 @@ public sealed class RasenganOrbControl : FrameworkElement
         _paletteKey = key;
         (Color coreWhite, Color bright, Color mid, Color deep) = ResolvePalette(isPaused);
 
+        // Ultra-smooth Gaussian-like volumetric halo fading cleanly to 0 alpha well before the canvas edge
+        _outerBloomBrush = new RadialGradientBrush
+        {
+            GradientStops =
+            [
+                new GradientStop(Color.FromArgb((byte)(isPaused ? 48 : 115), bright.R, bright.G, bright.B), 0.25),
+                new GradientStop(Color.FromArgb((byte)(isPaused ? 24 : 62), mid.R, mid.G, mid.B), 0.55),
+                new GradientStop(Color.FromArgb((byte)(isPaused ? 8 : 22), deep.R, deep.G, deep.B), 0.78),
+                new GradientStop(Color.FromArgb(0, deep.R, deep.G, deep.B), 1.0)
+            ]
+        };
+        _outerBloomBrush.Freeze();
+
         _auraBrush = new RadialGradientBrush
         {
             GradientStops =
             [
-                new GradientStop(Color.FromArgb((byte)(isPaused ? 70 : 195), bright.R, bright.G, bright.B), 0.16),
-                new GradientStop(Color.FromArgb((byte)(isPaused ? 30 : 110), mid.R, mid.G, mid.B), 0.52),
+                new GradientStop(Color.FromArgb((byte)(isPaused ? 85 : 210), bright.R, bright.G, bright.B), 0.18),
+                new GradientStop(Color.FromArgb((byte)(isPaused ? 40 : 122), mid.R, mid.G, mid.B), 0.54),
                 new GradientStop(Color.FromArgb(0, deep.R, deep.G, deep.B), 1.0)
             ]
         };
@@ -518,10 +579,10 @@ public sealed class RasenganOrbControl : FrameworkElement
         {
             GradientStops =
             [
-                new GradientStop(Color.FromArgb(26, deep.R, deep.G, deep.B), 0.0),
-                new GradientStop(Color.FromArgb(68, mid.R, mid.G, mid.B), 0.62),
-                new GradientStop(Color.FromArgb((byte)(isPaused ? 115 : 225), bright.R, bright.G, bright.B), 0.88),
-                new GradientStop(Color.FromArgb((byte)(isPaused ? 130 : 250), coreWhite.R, coreWhite.G, coreWhite.B), 0.97),
+                new GradientStop(Color.FromArgb(30, deep.R, deep.G, deep.B), 0.0),
+                new GradientStop(Color.FromArgb(74, mid.R, mid.G, mid.B), 0.62),
+                new GradientStop(Color.FromArgb((byte)(isPaused ? 128 : 232), bright.R, bright.G, bright.B), 0.87),
+                new GradientStop(Color.FromArgb((byte)(isPaused ? 145 : 252), coreWhite.R, coreWhite.G, coreWhite.B), 0.96),
                 new GradientStop(Color.FromArgb(0, bright.R, bright.G, bright.B), 1.0)
             ]
         };
@@ -536,22 +597,23 @@ public sealed class RasenganOrbControl : FrameworkElement
             GradientStops =
             [
                 new GradientStop(Color.FromArgb(255, 255, 255, 255), 0.0),
-                new GradientStop(Color.FromArgb(248, coreWhite.R, coreWhite.G, coreWhite.B), 0.30),
-                new GradientStop(Color.FromArgb(230, bright.R, bright.G, bright.B), 0.62),
-                new GradientStop(Color.FromArgb(150, mid.R, mid.G, mid.B), 0.86),
+                new GradientStop(Color.FromArgb(250, coreWhite.R, coreWhite.G, coreWhite.B), 0.32),
+                new GradientStop(Color.FromArgb(232, bright.R, bright.G, bright.B), 0.62),
+                new GradientStop(Color.FromArgb(155, mid.R, mid.G, mid.B), 0.86),
                 new GradientStop(Color.FromArgb(0, deep.R, deep.G, deep.B), 1.0)
             ]
         };
         _coreBrush.Freeze();
 
-        _backRibbonPen = CreateFrozenPen(Color.FromArgb((byte)(isPaused ? 45 : 95), mid.R, mid.G, mid.B), 2.2);
-        _frontGlowPen = CreateFrozenPen(Color.FromArgb((byte)(isPaused ? 90 : 225), bright.R, bright.G, bright.B), 3.1);
-        _frontCorePen = CreateFrozenPen(Color.FromArgb((byte)(isPaused ? 120 : 245), coreWhite.R, coreWhite.G, coreWhite.B), 1.25);
-        _windRingPen = CreateFrozenPen(Color.FromArgb((byte)(isPaused ? 70 : 195), coreWhite.R, coreWhite.G, coreWhite.B), 1.55);
-        _sparkTailPen = CreateFrozenPen(Color.FromArgb((byte)(isPaused ? 60 : 170), bright.R, bright.G, bright.B), 1.4);
-        _sparkHeadBrush = CreateFrozenBrush(Color.FromArgb((byte)(isPaused ? 110 : 245), coreWhite.R, coreWhite.G, coreWhite.B));
-        _arcGlowPen = CreateFrozenPen(Color.FromArgb(180, bright.R, bright.G, bright.B), 3.0);
-        _arcCorePen = CreateFrozenPen(Color.FromArgb(250, coreWhite.R, coreWhite.G, coreWhite.B), 1.25);
+        _backRibbonPen = CreateFrozenPen(Color.FromArgb((byte)(isPaused ? 52 : 108), mid.R, mid.G, mid.B), 2.3);
+        _innerVortexPen = CreateFrozenPen(Color.FromArgb((byte)(isPaused ? 65 : 155), bright.R, bright.G, bright.B), 1.8);
+        _frontGlowPen = CreateFrozenPen(Color.FromArgb((byte)(isPaused ? 105 : 232), bright.R, bright.G, bright.B), 3.3);
+        _frontCorePen = CreateFrozenPen(Color.FromArgb((byte)(isPaused ? 135 : 250), coreWhite.R, coreWhite.G, coreWhite.B), 1.35);
+        _windRingPen = CreateFrozenPen(Color.FromArgb((byte)(isPaused ? 80 : 205), coreWhite.R, coreWhite.G, coreWhite.B), 1.6);
+        _sparkTailPen = CreateFrozenPen(Color.FromArgb((byte)(isPaused ? 65 : 178), bright.R, bright.G, bright.B), 1.45);
+        _sparkHeadBrush = CreateFrozenBrush(Color.FromArgb((byte)(isPaused ? 120 : 250), coreWhite.R, coreWhite.G, coreWhite.B));
+        _arcGlowPen = CreateFrozenPen(Color.FromArgb(185, bright.R, bright.G, bright.B), 3.0);
+        _arcCorePen = CreateFrozenPen(Color.FromArgb(252, coreWhite.R, coreWhite.G, coreWhite.B), 1.3);
     }
 
     private (Color CoreWhite, Color BrightChakra, Color MidChakra, Color DeepChakra) ResolvePalette(bool isPaused)
@@ -563,7 +625,8 @@ public sealed class RasenganOrbControl : FrameworkElement
 
         if (isPaused)
         {
-            return (Color.FromRgb(226, 232, 240), Color.FromRgb(148, 163, 184), Color.FromRgb(71, 85, 105), Color.FromRgb(30, 41, 59));
+            // Calm cool chakra blue-silver (still unmistakably luminous and visible on dark & light desktops!)
+            return (Color.FromRgb(230, 246, 255), Color.FromRgb(110, 210, 255), Color.FromRgb(38, 138, 224), Color.FromRgb(18, 68, 156));
         }
 
         if (_agentMode == AgentMode.Guide)

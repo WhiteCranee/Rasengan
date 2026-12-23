@@ -6,6 +6,8 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
+using Microsoft.Win32;
+using Rasengan.App.Controls;
 using Rasengan.Core.Abstractions;
 using Rasengan.Core.Models;
 using Rasengan.Core.Orchestration;
@@ -18,23 +20,44 @@ using Separator = System.Windows.Controls.Separator;
 namespace Rasengan.App.Views;
 
 /// <summary>
-/// Pure single-orb 60-120 FPS procedural Rasengan floating voice assistant interface.
-/// Click-through by default, OBS-visible, local wake-word standby ("Ninjutsu, activate."),
-/// clear active listening indicator, and manual Push-to-Talk fallback (Ctrl+Alt+Space).
+/// Pure single-orb zero-clip procedural Rasengan floating voice assistant interface.
+/// Click-through by default, OBS-visible, ironclad TopMost z-order watchdog so it NEVER drops behind
+/// other apps, never clips its bloom, and stays locked within active display bounds.
 /// </summary>
 public partial class CommandBarWindow : Window
 {
     private const string MistralBillingUrl = "https://admin.mistral.ai/subscription";
     private const string MistralApiKeysUrl = "https://console.mistral.ai/api-keys";
 
+    // Frozen static brushes eliminate per-status GC allocations and memory creep
+    private static readonly SolidColorBrush BrushErrorRed = FreezeBrush(Color.FromRgb(239, 68, 68));
+    private static readonly SolidColorBrush BrushGuideTeal = FreezeBrush(Color.FromRgb(52, 245, 212));
+    private static readonly SolidColorBrush BrushFlameOrange = FreezeBrush(Color.FromRgb(255, 140, 26));
+    private static readonly SolidColorBrush BrushChakraCyan = FreezeBrush(Color.FromRgb(56, 224, 255));
+    private static readonly SolidColorBrush BrushPttBg = FreezeBrush(Color.FromArgb(238, 36, 21, 5));
+    private static readonly SolidColorBrush BrushPttBorder = FreezeBrush(Color.FromRgb(245, 158, 11));
+    private static readonly SolidColorBrush BrushPttDot = FreezeBrush(Color.FromRgb(251, 191, 36));
+    private static readonly SolidColorBrush BrushListenBg = FreezeBrush(Color.FromArgb(238, 5, 35, 27));
+    private static readonly SolidColorBrush BrushListenBorder = FreezeBrush(Color.FromRgb(16, 185, 129));
+    private static readonly SolidColorBrush BrushListenDot = FreezeBrush(Color.FromRgb(52, 211, 153));
+
+    private static SolidColorBrush FreezeBrush(Color c)
+    {
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        return b;
+    }
+
     private readonly RasenganOrchestrator _orchestrator;
     private readonly ISecretStore _secretStore;
     private readonly Action _requestExit;
     private readonly StringBuilder _logBuilder = new();
     private readonly DispatcherTimer _captionFadeTimer;
+    private readonly DispatcherTimer _topmostGuardTimer;
     private bool _listeningPulseRunning;
     private bool _isSetupOrbExpanded;
     private bool _syncingWakeUi;
+    private bool _isExiting;
 
     private IReadOnlyList<MonitorBounds> _monitors = Array.Empty<MonitorBounds>();
     private nint _hwnd;
@@ -60,6 +83,8 @@ public partial class CommandBarWindow : Window
         SourceInitialized += OnSourceInitialized;
         Loaded += OnLoaded;
         SizeChanged += OnOrbWindowSizeChanged;
+        Deactivated += (_, _) => EnforceOrbAlwaysVisibleAndOnTop(forceTopMost: false);
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
         _captionFadeTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3.2) };
         _captionFadeTimer.Tick += (_, _) =>
@@ -67,6 +92,15 @@ public partial class CommandBarWindow : Window
             _captionFadeTimer.Stop();
             FadeCaption(0.0);
         };
+
+        // Ironclad TopMost & on-screen watchdog: detects Windows 10/11 DWM z-band demotion
+        // (behind Firefox/Discord/Electron/OBS/Video players) and restores the orb instantly with zero focus steal!
+        _topmostGuardTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(1200)
+        };
+        _topmostGuardTimer.Tick += (_, _) => EnforceOrbAlwaysVisibleAndOnTop(forceTopMost: false);
+        _topmostGuardTimer.Start();
 
         _orchestrator.StatusChanged += OnStatusChanged;
         _orchestrator.ApprovalChanged += OnApprovalChanged;
@@ -91,6 +125,7 @@ public partial class CommandBarWindow : Window
         Win32Interop.SetCaptureExclusion(_hwnd, excludeFromCapture: !_orchestrator.CurrentSettings.VisibleInObs);
 
         RestoreOrDockTopCenter();
+        EnforceOrbAlwaysVisibleAndOnTop(forceTopMost: true);
         LoadSettingsIntoUi();
         UpdateUsageDisplay(_orchestrator.CurrentUsage);
 
@@ -244,9 +279,107 @@ public partial class CommandBarWindow : Window
         });
     }
 
+    public void BringOrbToFront()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            EnforceOrbAlwaysVisibleAndOnTop(forceTopMost: true);
+            ClampOrbToVisibleDesktop();
+        });
+    }
+
+    public void PrepareForExit()
+    {
+        _isExiting = true;
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            ClampOrbToVisibleDesktop();
+            EnforceOrbAlwaysVisibleAndOnTop(forceTopMost: true);
+        });
+    }
+
+    private void EnforceOrbAlwaysVisibleAndOnTop(bool forceTopMost)
+    {
+        if (_isExiting)
+        {
+            return;
+        }
+
+        if (!IsVisible)
+        {
+            Show();
+        }
+
+        if (WindowState == WindowState.Minimized)
+        {
+            WindowState = WindowState.Normal;
+        }
+
+        if (!Topmost)
+        {
+            Topmost = true;
+        }
+
+        if (_hwnd == nint.Zero && IsLoaded)
+        {
+            _hwnd = new WindowInteropHelper(this).Handle;
+        }
+
+        if (_hwnd != nint.Zero)
+        {
+            Win32Interop.EnsureTopMostNoActivate(_hwnd, force: forceTopMost);
+            Win32Interop.SetCaptureExclusion(_hwnd, excludeFromCapture: !_orchestrator.CurrentSettings.VisibleInObs);
+        }
+    }
+
+    private void ClampOrbToVisibleDesktop()
+    {
+        if (!IsLoaded || _isMouseCaptured)
+        {
+            return;
+        }
+
+        double winW = ActualWidth > 0 ? ActualWidth : RasenganOrbControl.SpriteSize + 20.0;
+        double winH = ActualHeight > 0 ? ActualHeight : RasenganOrbControl.SpriteSize + 16.0;
+
+        double vLeft = SystemParameters.VirtualScreenLeft;
+        double vTop = SystemParameters.VirtualScreenTop;
+        double vRight = vLeft + Math.Max(320.0, SystemParameters.VirtualScreenWidth);
+        double vBottom = vTop + Math.Max(240.0, SystemParameters.VirtualScreenHeight);
+
+        // Keep at least the entire orb cleanly inside the visible desktop (never stranded off-screen!)
+        double minLeft = vLeft - Math.Max(0.0, (winW - RasenganOrbControl.SpriteSize) * 0.5) + 4.0;
+        double maxLeft = vRight - winW + Math.Max(0.0, (winW - RasenganOrbControl.SpriteSize) * 0.5) - 4.0;
+        double minTop = vTop + 4.0;
+        double maxTop = Math.Max(minTop, vBottom - Math.Min(winH, RasenganOrbControl.SpriteSize + 24.0) - 8.0);
+
+        if (!double.IsFinite(Left) || !double.IsFinite(Top))
+        {
+            DockTopCenter(clearSavedPosition: false);
+            return;
+        }
+
+        double clampedLeft = Math.Clamp(Left, minLeft, Math.Max(minLeft, maxLeft));
+        double clampedTop = Math.Clamp(Top, minTop, maxTop);
+
+        if (Math.Abs(clampedLeft - Left) > 1.0)
+        {
+            Left = clampedLeft;
+        }
+
+        if (Math.Abs(clampedTop - Top) > 1.0)
+        {
+            Top = clampedTop;
+        }
+    }
+
     private void AnimateOrbMorph(bool expanded)
     {
-        double targetSize = expanded ? 408.0 : 148.0;
+        double targetSize = expanded ? 408.0 : RasenganOrbControl.SpriteSize;
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
         var sizeDur = TimeSpan.FromMilliseconds(expanded ? 280 : 240);
 
@@ -315,6 +448,7 @@ public partial class CommandBarWindow : Window
         {
             Left = s.SavedOrbLeft.Value;
             Top = s.SavedOrbTop.Value;
+            ClampOrbToVisibleDesktop();
             return;
         }
 
@@ -335,9 +469,9 @@ public partial class CommandBarWindow : Window
         double monWidth = active.Width / scale;
         double monHeight = active.Height / scale;
 
-        double winW = ActualWidth > 0 ? ActualWidth : 160.0;
+        double winW = ActualWidth > 0 ? ActualWidth : (RasenganOrbControl.SpriteSize + 20.0);
         Left = monLeft + ((monWidth - winW) / 2.0);
-        Top = monTop + Math.Max(18.0, (monHeight * 0.11) - 32.0);
+        Top = monTop + Math.Max(14.0, (monHeight * 0.10) - 42.0);
 
         if (clearSavedPosition)
         {
@@ -345,15 +479,23 @@ public partial class CommandBarWindow : Window
             s.SavedOrbTop = null;
             _orchestrator.UpdateSettings(s);
         }
+
+        EnforceOrbAlwaysVisibleAndOnTop(forceTopMost: true);
     }
 
     private void OnOrbWindowSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        // Keep the Rasengan horizontally centered on the exact same screen X whenever a caption/drawer expands or collapses!
+        // Keep the Rasengan horizontally centered on the exact same screen X whenever a caption/drawer expands or collapses,
+        // and clamp to visible desktop bounds so it NEVER clips off the screen edge!
         if (e.WidthChanged && e.PreviousSize.Width > 0 && IsLoaded && !_isMouseCaptured)
         {
             double deltaW = e.NewSize.Width - e.PreviousSize.Width;
             Left -= deltaW * 0.5;
+        }
+
+        if (IsLoaded && !_isMouseCaptured)
+        {
+            ClampOrbToVisibleDesktop();
         }
     }
 
@@ -432,14 +574,13 @@ public partial class CommandBarWindow : Window
             RasenganOrb.SetVisualState(status.Phase, status.Mode, status.IsVoiceListening, theme);
             UpdateListeningIndicator(status);
 
-            Color dotColor = status.Phase is AgentPhase.Error or AgentPhase.AwaitingApproval
-                ? Color.FromRgb(239, 68, 68)
+            CaptionDot.Fill = status.Phase is AgentPhase.Error or AgentPhase.AwaitingApproval
+                ? BrushErrorRed
                 : status.Mode == AgentMode.Guide
-                    ? Color.FromRgb(52, 245, 212)
+                    ? BrushGuideTeal
                     : string.Equals(theme, "MistralFlame", StringComparison.OrdinalIgnoreCase)
-                        ? Color.FromRgb(255, 140, 26)
-                        : Color.FromRgb(56, 224, 255);
-            CaptionDot.Fill = new SolidColorBrush(dotColor);
+                        ? BrushFlameOrange
+                        : BrushChakraCyan;
 
             if (!string.IsNullOrWhiteSpace(status.ErrorBanner))
             {
@@ -500,23 +641,23 @@ public partial class CommandBarWindow : Window
         if (status.IsPushToTalkActive)
         {
             ListeningIndicatorText.Text = "PUSH-TO-TALK · RELEASE TO SEND";
-            ListeningIndicatorBadge.Background = new SolidColorBrush(Color.FromArgb(238, 36, 21, 5));
-            ListeningIndicatorBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(245, 158, 11));
-            ListeningPulseDot.Fill = new SolidColorBrush(Color.FromRgb(251, 191, 36));
+            ListeningIndicatorBadge.Background = BrushPttBg;
+            ListeningIndicatorBadge.BorderBrush = BrushPttBorder;
+            ListeningPulseDot.Fill = BrushPttDot;
         }
         else if (_orchestrator.CurrentSettings.ActivationMode == VoiceActivationMode.Continuous)
         {
             ListeningIndicatorText.Text = "LISTENING (CONTINUOUS)";
-            ListeningIndicatorBadge.Background = new SolidColorBrush(Color.FromArgb(238, 5, 35, 27));
-            ListeningIndicatorBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(16, 185, 129));
-            ListeningPulseDot.Fill = new SolidColorBrush(Color.FromRgb(52, 211, 153));
+            ListeningIndicatorBadge.Background = BrushListenBg;
+            ListeningIndicatorBadge.BorderBrush = BrushListenBorder;
+            ListeningPulseDot.Fill = BrushListenDot;
         }
         else
         {
             ListeningIndicatorText.Text = status.IsVoiceListening ? "LISTENING — SPEAK NOW" : "ACTIVATING MIC…";
-            ListeningIndicatorBadge.Background = new SolidColorBrush(Color.FromArgb(238, 5, 35, 27));
-            ListeningIndicatorBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(16, 185, 129));
-            ListeningPulseDot.Fill = new SolidColorBrush(Color.FromRgb(52, 211, 153));
+            ListeningIndicatorBadge.Background = BrushListenBg;
+            ListeningIndicatorBadge.BorderBrush = BrushListenBorder;
+            ListeningPulseDot.Fill = BrushListenDot;
         }
 
         if (ListeningIndicatorBadge.Visibility != Visibility.Visible)
@@ -1179,12 +1320,19 @@ public partial class CommandBarWindow : Window
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
-        e.Cancel = true;
-        Hide();
+        if (!_isExiting)
+        {
+            // Never let stray Alt+F4 destroy or permanently hide the floating orb!
+            e.Cancel = true;
+            EnforceOrbAlwaysVisibleAndOnTop(forceTopMost: true);
+        }
     }
 
     public void DetachEvents()
     {
+        _isExiting = true;
+        _topmostGuardTimer.Stop();
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         RasenganOrb.StopAnimation();
         _captionFadeTimer.Stop();
         _orchestrator.StatusChanged -= OnStatusChanged;

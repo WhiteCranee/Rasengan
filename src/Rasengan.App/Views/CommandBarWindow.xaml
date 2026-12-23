@@ -11,12 +11,12 @@
         ShowActivated="False"
         ResizeMode="NoResize"
         SizeToContent="WidthAndHeight">
-    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Top" Margin="6,2,6,8">
+    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Top" Margin="10,6,10,10">
 
-        <!-- 60-120 FPS PROCEDURAL 3D RASENGAN ORB (morphs smoothly from 148×148 floating orb into 408×408 API-Token Asker sphere!) -->
+        <!-- ZERO-CLIP 188x188 PROCEDURAL 3D RASENGAN ORB (morphs smoothly into 408x408 API-Token Asker sphere!) -->
         <Grid x:Name="OrbContainer"
-              Width="148"
-              Height="148"
+              Width="188"
+              Height="188"
               HorizontalAlignment="Center"
               Cursor="SizeAll"
               Background="Transparent"
@@ -189,7 +189,7 @@
             </Border>
         </Grid>
 
-        <!-- Unmistakable Active Listening Indicator (zero-shader lightweight glow, visible ONLY after activation) -->
+        <!-- Unmistakable Active Listening Indicator (sits cleanly inside transparent lower padding below the 76px sphere, never overlapping the orb) -->
         <Border x:Name="ListeningIndicatorBadge"
                 Visibility="Collapsed"
                 HorizontalAlignment="Center"
@@ -198,7 +198,7 @@
                 BorderThickness="1.5"
                 CornerRadius="14"
                 Padding="13,5"
-                Margin="0,-8,0,6"
+                Margin="0,-24,0,6"
                 IsHitTestVisible="False">
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <Ellipse x:Name="ListeningPulseDot"
@@ -227,7 +227,7 @@
                 BorderThickness="1"
                 CornerRadius="16"
                 Padding="14,7"
-                Margin="0,-6,0,0"
+                Margin="0,2,0,0"
                 Opacity="0"
                 IsHitTestVisible="False">
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">

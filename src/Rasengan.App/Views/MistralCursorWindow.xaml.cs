@@ -71,6 +71,12 @@ public partial class MistralCursorWindow : Window
             int winX = physicalX - hotspotPx;
             int winY = physicalY - hotspotPx;
 
+            // Guard against Windows 10/11 DWM TopMost z-band desync before moving
+            if (Win32Interop.IsCoveredByNonTopmostWindow(_hwnd))
+            {
+                Win32Interop.EnsureTopMostNoActivate(_hwnd, force: true);
+            }
+
             // Direct native Win32 window move: 0 WPF layout passes, 0 bitmap redraws, 0 DWM stalls!
             Win32Interop.SetWindowPos(
                 _hwnd,
