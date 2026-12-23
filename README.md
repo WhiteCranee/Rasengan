@@ -63,10 +63,10 @@
 
 | Action | How |
 |---|---|
-| **Wake Rasengan (offline)** | Say **`"activate"`** → orb flares & pulsing **`● LISTENING — SPEAK NOW`** pill appears |
-| **Toggle Wake Word On/Off** | Taskbar **Show hidden icons** → right-click Rasengan → **`Wake Word ("activate")`** (or Settings → **Local Wake Word Enabled**) |
-| **Push-to-Talk (hold)** | Hold **`Ctrl + Alt + Space`** → speak → release to send (works even with Wake Word disabled) |
-| **Push-to-Talk (1-click)** | System Tray → **Push-to-Talk (Listen Once)** or Settings → **Push-to-Talk Now** |
+| **Wake Word (default, offline)** | Say **`"activate"`** → orb flares & pulsing **`● LISTENING — SPEAK NOW`** pill appears |
+| **Push-to-Talk Only** | Taskbar **Show hidden icons** → right-click Rasengan → **`Push-to-Talk Only`** (or Settings) → hold **`Ctrl + Alt + Space`** |
+| **Continuous Listening (Always On)** | Taskbar **Show hidden icons** → right-click Rasengan → **`Continuous Listening (Always On)`** (or Settings → **Continuous**) — talk hands-free anytime with auto quiet-idle sleep |
+| **Push-to-Talk (1-click anytime)** | System Tray → **Push-to-Talk Now (Listen Once)** or Settings → **Push-to-Talk Now** |
 | **Open Morphing Setup** | System Tray → **Quick Setup Guide (15s)…** or Settings → **Setup Guide** |
 | **Settings & Usage** | **`Ctrl + Shift + Space`** or double-click the System Tray icon |
 | **Move / Re-center Orb** | System Tray → **Move Rasengan** / **Re-center Rasengan** |

@@ -22,7 +22,9 @@ public partial class App : Application
 {
     private Mutex? _singleInstanceMutex;
     private NotifyIcon? _trayIcon;
-    private ToolStripMenuItem? _wakeWordTrayToggle;
+    private ToolStripMenuItem? _wakeWordTrayItem;
+    private ToolStripMenuItem? _pttOnlyTrayItem;
+    private ToolStripMenuItem? _continuousTrayItem;
     private ToolStripMenuItem? _obsTrayToggle;
     private Icon? _generatedIcon;
     private GlobalOverrideHook? _globalHook;
@@ -149,22 +151,42 @@ public partial class App : Application
         _generatedIcon = CreateMistralTrayIcon();
 
         var menu = new ContextMenuStrip();
-        menu.Items.Add("Push-to-Talk (Listen Once)", null, (_, _) => _ = _orchestrator?.TriggerManualListenOnceAsync());
+        menu.Items.Add("Push-to-Talk Now (Listen Once)", null, (_, _) => _ = _orchestrator?.TriggerManualListenOnceAsync());
+        menu.Items.Add(new ToolStripSeparator());
 
-        _wakeWordTrayToggle = new ToolStripMenuItem("Wake Word (\"activate\")")
+        _wakeWordTrayItem = new ToolStripMenuItem("Wake Word (\"activate\")")
         {
-            CheckOnClick = true,
             Checked = (_orchestrator?.CurrentSettings.ActivationMode ?? VoiceActivationMode.WakeWordOnly) == VoiceActivationMode.WakeWordOnly
         };
-        _wakeWordTrayToggle.Click += (_, _) =>
+        _wakeWordTrayItem.Click += (_, _) =>
         {
-            bool enableWake = _wakeWordTrayToggle.Checked;
-            _commandBarWindow?.SetWakeWordEnabledFromTray(enableWake);
+            _commandBarWindow?.SetActivationModeFromTray(VoiceActivationMode.WakeWordOnly);
             UpdateTrayTooltip();
         };
-        menu.Items.Add(_wakeWordTrayToggle);
+        menu.Items.Add(_wakeWordTrayItem);
 
-        menu.Items.Add("Return to Standby", null, (_, _) => _ = _orchestrator?.ArmStandbyAsync());
+        _pttOnlyTrayItem = new ToolStripMenuItem("Push-to-Talk Only (Ctrl+Alt+Space)")
+        {
+            Checked = _orchestrator?.CurrentSettings.ActivationMode == VoiceActivationMode.PushToTalkOnly
+        };
+        _pttOnlyTrayItem.Click += (_, _) =>
+        {
+            _commandBarWindow?.SetActivationModeFromTray(VoiceActivationMode.PushToTalkOnly);
+            UpdateTrayTooltip();
+        };
+        menu.Items.Add(_pttOnlyTrayItem);
+
+        _continuousTrayItem = new ToolStripMenuItem("Continuous Listening (Always On)")
+        {
+            Checked = _orchestrator?.CurrentSettings.ActivationMode == VoiceActivationMode.Continuous
+        };
+        _continuousTrayItem.Click += (_, _) =>
+        {
+            _commandBarWindow?.SetActivationModeFromTray(VoiceActivationMode.Continuous);
+            UpdateTrayTooltip();
+        };
+        menu.Items.Add(_continuousTrayItem);
+
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Move Rasengan (Drag to Reposition)", null, (_, _) => _commandBarWindow?.EnableOneShotOrbMove());
         menu.Items.Add("Re-center Rasengan (Top Center)", null, (_, _) => _commandBarWindow?.RecenterOrb());
@@ -196,11 +218,21 @@ public partial class App : Application
                 return;
             }
 
-            if (_wakeWordTrayToggle is not null)
+            if (_wakeWordTrayItem is not null)
             {
                 string phrase = string.IsNullOrWhiteSpace(s.WakePhrase) ? "activate" : s.WakePhrase;
-                _wakeWordTrayToggle.Text = $"Wake Word (\"{phrase}\")";
-                _wakeWordTrayToggle.Checked = s.ActivationMode == VoiceActivationMode.WakeWordOnly;
+                _wakeWordTrayItem.Text = $"Wake Word (\"{phrase}\")";
+                _wakeWordTrayItem.Checked = s.ActivationMode == VoiceActivationMode.WakeWordOnly;
+            }
+
+            if (_pttOnlyTrayItem is not null)
+            {
+                _pttOnlyTrayItem.Checked = s.ActivationMode == VoiceActivationMode.PushToTalkOnly;
+            }
+
+            if (_continuousTrayItem is not null)
+            {
+                _continuousTrayItem.Checked = s.ActivationMode == VoiceActivationMode.Continuous;
             }
 
             if (_obsTrayToggle is not null)

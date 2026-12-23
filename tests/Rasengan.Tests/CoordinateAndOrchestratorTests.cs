@@ -340,6 +340,38 @@ public sealed class CoordinateAndOrchestratorTests
     }
 
     [Fact]
+    public async Task Orchestrator_SwitchingBetweenWakeWordPushToTalkAndContinuous_TransitionsCleanly()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        await fx.Orchestrator.InitializeVoiceModeAsync();
+
+        // 1. Starts in WakeWordOnly standby
+        Assert.True(fx.WakeWord.IsListening);
+        Assert.False(fx.Audio.IsCapturing);
+        Assert.False(fx.Stt.IsConnected);
+
+        // 2. Switch to PushToTalkOnly -> stops local wake-word detector cleanly
+        RasenganSettings ptt = fx.Orchestrator.CurrentSettings;
+        ptt.ActivationMode = VoiceActivationMode.PushToTalkOnly;
+        fx.Orchestrator.UpdateSettings(ptt);
+        await WaitUntilAsync(() => !fx.WakeWord.IsListening && !fx.Audio.IsCapturing && !fx.Stt.IsConnected);
+
+        // 3. Switch to Continuous -> opens live STT & mic hands-free without wake word
+        RasenganSettings cont = fx.Orchestrator.CurrentSettings;
+        cont.ActivationMode = VoiceActivationMode.Continuous;
+        fx.Orchestrator.UpdateSettings(cont);
+        await WaitUntilAsync(() => fx.Orchestrator.IsVoiceListening && fx.Audio.IsCapturing && fx.Stt.IsConnected && !fx.WakeWord.IsListening);
+
+        // 4. Switch back to WakeWordOnly -> closes mic/STT and re-arms local offline wake word
+        RasenganSettings wake = fx.Orchestrator.CurrentSettings;
+        wake.ActivationMode = VoiceActivationMode.WakeWordOnly;
+        fx.Orchestrator.UpdateSettings(wake);
+        await WaitUntilAsync(() => fx.WakeWord.IsListening && !fx.Audio.IsCapturing && !fx.Stt.IsConnected);
+
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
     public async Task Orchestrator_WakeWordOnlyStandby_BlocksAllAudioAndScreenCaptureBeforeTrigger()
     {
         var fx = new OrchestratorFixture(AgentMode.Act);

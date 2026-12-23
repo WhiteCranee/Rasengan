@@ -468,15 +468,12 @@
                         Padding="10,8"
                         Margin="0,0,0,9">
                     <StackPanel>
-                        <DockPanel Margin="0,0,0,6">
-                            <CheckBox x:Name="WakeWordEnabledCheck"
-                                      Content="Local Wake Word Enabled"
-                                      Foreground="#FF7DD3FC"
-                                      FontWeight="SemiBold"
-                                      FontSize="11.5"
-                                      VerticalAlignment="Center"
-                                      Checked="OnWakeWordCheckChanged"
-                                      Unchecked="OnWakeWordCheckChanged" />
+                        <DockPanel Margin="0,0,0,7">
+                            <TextBlock Text="Voice Activation Method"
+                                       Foreground="#FF7DD3FC"
+                                       FontWeight="SemiBold"
+                                       FontSize="11.5"
+                                       VerticalAlignment="Center" />
                             <Button DockPanel.Dock="Right"
                                     Content="Push-to-Talk Now"
                                     Style="{StaticResource PillIconButton}"
@@ -486,28 +483,51 @@
                                     FontSize="10.5"
                                     Click="OnPushToTalkNowClick" />
                         </DockPanel>
-                        <UniformGrid Columns="2" Margin="0,0,0,5">
-                            <StackPanel Margin="0,0,6,0">
-                                <TextBlock Text="Activation Mode" Foreground="{StaticResource TextMutedBrush}" FontSize="10" Margin="0,0,0,2" />
-                                <ComboBox x:Name="ActivationModeCombo"
-                                          Height="26"
-                                          FontSize="11"
-                                          SelectionChanged="OnActivationModeSelectionChanged" />
-                            </StackPanel>
-                            <StackPanel Margin="6,0,0,0">
-                                <TextBlock Text="Local Wake Phrase" Foreground="{StaticResource TextMutedBrush}" FontSize="10" Margin="0,0,0,2" />
-                                <TextBox x:Name="WakePhraseBox"
-                                         Text="activate"
-                                         Height="26"
-                                         Background="#FF0D1117"
+                        <UniformGrid Columns="3" Margin="0,0,0,7">
+                            <RadioButton x:Name="ModeWakeWordRadio"
+                                         GroupName="VoiceActivationMethod"
+                                         Content="Wake Word"
                                          Foreground="White"
-                                         BorderBrush="#33FFFFFF"
-                                         BorderThickness="1"
-                                         Padding="6,3"
-                                         FontSize="11" />
-                            </StackPanel>
+                                         FontSize="11"
+                                         FontWeight="SemiBold"
+                                         VerticalAlignment="Center"
+                                         Checked="OnVoiceModeRadioChecked" />
+                            <RadioButton x:Name="ModePttRadio"
+                                         GroupName="VoiceActivationMethod"
+                                         Content="Push-to-Talk"
+                                         Foreground="White"
+                                         FontSize="11"
+                                         FontWeight="SemiBold"
+                                         VerticalAlignment="Center"
+                                         Checked="OnVoiceModeRadioChecked" />
+                            <RadioButton x:Name="ModeContinuousRadio"
+                                         GroupName="VoiceActivationMethod"
+                                         Content="Continuous"
+                                         Foreground="#FF6EE7B7"
+                                         FontSize="11"
+                                         FontWeight="SemiBold"
+                                         VerticalAlignment="Center"
+                                         Checked="OnVoiceModeRadioChecked" />
                         </UniformGrid>
-                        <TextBlock Text="Zero recording, storage, or screenshots before trigger · Hold Ctrl+Alt+Space for Push-to-Talk"
+                        <Grid Margin="0,0,0,5">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="Local Wake Phrase:" Foreground="{StaticResource TextMutedBrush}" FontSize="10.5" VerticalAlignment="Center" Margin="0,0,8,0" />
+                            <TextBox x:Name="WakePhraseBox"
+                                     Grid.Column="1"
+                                     Text="activate"
+                                     Height="25"
+                                     Background="#FF0D1117"
+                                     Foreground="White"
+                                     BorderBrush="#33FFFFFF"
+                                     BorderThickness="1"
+                                     Padding="6,2"
+                                     FontSize="11" />
+                        </Grid>
+                        <TextBlock x:Name="ActivationModeHintText"
+                                   Text="Zero recording/screenshots before &quot;activate&quot; · Hold Ctrl+Alt+Space anytime"
                                    Foreground="{StaticResource TextMutedBrush}"
                                    FontSize="10"
                                    TextWrapping="Wrap" />
