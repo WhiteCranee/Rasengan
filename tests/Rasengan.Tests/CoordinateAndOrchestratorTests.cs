@@ -509,6 +509,55 @@ public sealed class CoordinateAndOrchestratorTests
     }
 
     [Fact]
+    public async Task Orchestrator_AnyUserSpeechStartedDuringActiveAction_ImmediatelyCancelsAction()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        var startedGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Vision.DelayNextTurnMs = 5000;
+        fx.Vision.OnTurnStarted = () => startedGate.TrySetResult(true);
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [new AgentAction("c1", ActionKind.Click, MarkId: 1, Reason: "Should never run after user speaks")],
+            "tool_calls"));
+
+        _ = fx.Orchestrator.SubmitUserPromptAsync("Click Search");
+        await startedGate.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(AgentPhase.Thinking, fx.Orchestrator.CurrentPhase);
+
+        // User starts speaking ANYTHING — active turn must cancel immediately and NEVER execute the click!
+        fx.Stt.SimulateSpeechStarted();
+        await WaitUntilAsync(() => fx.Vision.WasCancelled && fx.Orchestrator.CurrentPhase != AgentPhase.Thinking);
+
+        Assert.True(fx.Vision.WasCancelled);
+        Assert.Empty(fx.Input.Clicks);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_AnySpokenWordsDuringActiveAction_ImmediatelyCancelsAction()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        var startedGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Vision.DelayNextTurnMs = 5000;
+        fx.Vision.OnTurnStarted = () => startedGate.TrySetResult(true);
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [new AgentAction("c1", ActionKind.Click, MarkId: 1, Reason: "Should never run")],
+            "tool_calls"));
+
+        _ = fx.Orchestrator.SubmitUserPromptAsync("Click Search");
+        await startedGate.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // User speaks arbitrary words (not even "stop") — must immediately cancel active action!
+        fx.Stt.SimulateTranscriptDelta("Hey wait actually");
+        await WaitUntilAsync(() => fx.Vision.WasCancelled && fx.Orchestrator.CurrentPhase != AgentPhase.Thinking);
+
+        Assert.True(fx.Vision.WasCancelled);
+        Assert.Empty(fx.Input.Clicks);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
     public async Task Orchestrator_AutoHealsOnMistral3230HistoryError_WithoutSurfacingFailure()
     {
         var fx = new OrchestratorFixture(AgentMode.Act);
@@ -990,11 +1039,14 @@ public sealed class CoordinateAndOrchestratorTests
         private readonly Queue<MistralTurnResult> _turns = new();
         public int CallCount { get; private set; }
         public Exception? ThrowNext { get; set; }
+        public int DelayNextTurnMs { get; set; }
+        public Action? OnTurnStarted { get; set; }
+        public bool WasCancelled { get; private set; }
         public IReadOnlyList<MistralMessage>? LastMessages { get; private set; }
 
         public void EnqueueTurn(MistralTurnResult turn) => _turns.Enqueue(turn);
 
-        public Task<MistralTurnResult> StreamTurnAsync(
+        public async Task<MistralTurnResult> StreamTurnAsync(
             string apiKey,
             string model,
             AgentMode mode,
@@ -1005,6 +1057,22 @@ public sealed class CoordinateAndOrchestratorTests
         {
             CallCount++;
             LastMessages = messages;
+            OnTurnStarted?.Invoke();
+            if (DelayNextTurnMs > 0)
+            {
+                int delay = DelayNextTurnMs;
+                DelayNextTurnMs = 0;
+                try
+                {
+                    await Task.Delay(delay, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    WasCancelled = true;
+                    throw;
+                }
+            }
+
             if (ThrowNext is not null)
             {
                 Exception ex = ThrowNext;
@@ -1020,7 +1088,7 @@ public sealed class CoordinateAndOrchestratorTests
                 onTextDelta?.Invoke(next.AssistantText);
             }
 
-            return Task.FromResult(next);
+            return next;
         }
 
         public Task<ConnectionCheckResult> VerifyConnectionAsync(string apiKey, string requestedModel, CancellationToken ct) =>

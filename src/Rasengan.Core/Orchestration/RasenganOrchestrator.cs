@@ -313,6 +313,12 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 return;
             }
 
+            // Immediately stop any in-progress AI action/thinking when the user activates voice!
+            if (_phase is AgentPhase.Thinking or AgentPhase.Acting)
+            {
+                InterruptActiveActionForUserSpeech($"User voice ({triggerSource})");
+            }
+
             // Stop local offline wake-word detector first so mic device transitions cleanly
             _wakeWordDetector?.Stop();
             _isWakeWordArmed = false;
@@ -911,6 +917,16 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         _earlyLocalReflexPrompt = null;
         _lastPreAimedElementName = null;
 
+        // ALWAYS stop any in-progress AI action/thinking immediately the instant the user starts speaking!
+        if (_phase is AgentPhase.Thinking or AgentPhase.Acting)
+        {
+            InterruptActiveActionForUserSpeech("User started speaking");
+        }
+        else if (_settings.HeadphonesFullDuplex || !_audio.IsPlayingAudio)
+        {
+            InterruptSpeechOutputOnly();
+        }
+
         // Pre-capture screen & UIA immediately when user starts speaking (ONLY after explicit activation or Continuous mode!)
         if (_isActivatedSession || _settings.ActivationMode == VoiceActivationMode.Continuous)
         {
@@ -918,10 +934,6 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
             TriggerBackgroundPerceptionRefresh();
         }
 
-        if (_settings.HeadphonesFullDuplex || !_audio.IsPlayingAudio)
-        {
-            InterruptSpeechOutputOnly();
-        }
         PublishStatus(_phase, string.Empty);
     }
 
@@ -930,7 +942,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         CancelActivationTimeout();
         _lastVoiceActivityUtc = DateTimeOffset.UtcNow;
         _liveTranscript = partialText;
-        // Keep side one-liner clean (do not spam raw partial speech transcripts onto the side of the screen)
+        // Keep side text clean (do not spam raw partial speech transcripts onto the screen)
         PublishStatus(_phase, string.Empty);
 
         if (string.IsNullOrWhiteSpace(partialText))
@@ -949,15 +961,28 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         string trimmed = partialText.Trim();
         string lowerClean = trimmed.ToLowerInvariant().TrimEnd('.', '!', '?', ',');
 
-        // Instant mid-speech Emergency Stop (0ms wait for sentence end!)
-        if (_phase is AgentPhase.Thinking or AgentPhase.Acting &&
-            lowerClean is "stop" or "cancel" or "abort" or "arrête" or "arrete" or "stoppe")
+        // ALWAYS immediately stop any in-progress AI action/thinking as soon as ANY spoken words arrive
+        // (unless this delta is merely a trivial trailing word like "please" on the exact speculative turn just launched!).
+        if (_phase is AgentPhase.Thinking or AgentPhase.Acting && trimmed.Any(char.IsLetterOrDigit))
         {
-            CancelPendingSpeculativeDebounce();
-            _earlyLocalReflexPrompt = lowerClean;
-            _earlyLocalReflexAtUtc = DateTimeOffset.UtcNow;
-            EmergencyStop("Stopped");
-            return;
+            bool isSameSpeculativeContinuation =
+                _speculativePrompt is not null &&
+                (DateTimeOffset.UtcNow - _speculativeStartedUtc).TotalSeconds < 6.0 &&
+                IsSpeculativeCoveredByFinal(_speculativePrompt, trimmed);
+
+            if (!isSameSpeculativeContinuation)
+            {
+                CancelPendingSpeculativeDebounce();
+                if (lowerClean is "stop" or "cancel" or "abort" or "arrête" or "arrete" or "stoppe")
+                {
+                    _earlyLocalReflexPrompt = lowerClean;
+                    _earlyLocalReflexAtUtc = DateTimeOffset.UtcNow;
+                    EmergencyStop("Stopped");
+                    return;
+                }
+
+                InterruptActiveActionForUserSpeech($"User spoke: \"{trimmed}\"");
+            }
         }
 
         // Do not speculatively act while holding Push-to-Talk key or answering a risk approval prompt
@@ -2998,6 +3023,19 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
             _ttsCts?.Dispose();
             _ttsCts = null;
         }
+    }
+
+    /// <summary>
+    /// Immediately halts any in-flight Mistral thinking, click, drag, or typing the moment the user speaks,
+    /// while keeping the microphone actively listening for what the user is saying right now.
+    /// </summary>
+    private void InterruptActiveActionForUserSpeech(string reason)
+    {
+        Interlocked.Increment(ref _turnGeneration);
+        _speculativePrompt = null;
+        CancelActiveTurnAndAudio();
+        ActivityLogged?.Invoke($"Action interrupted immediately ({reason}).");
+        SetPhase(_voiceListening ? AgentPhase.Listening : AgentPhase.Idle, string.Empty);
     }
 
     private void CancelActiveTurnAndAudio()
