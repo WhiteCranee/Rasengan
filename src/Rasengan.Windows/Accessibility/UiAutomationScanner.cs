@@ -20,6 +20,7 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Menu),
         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem),
         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.CheckBox),
         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
@@ -34,7 +35,7 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
     private UiSnapshot? _cachedSnapshot;
     private DateTimeOffset _cachedAtUtc = DateTimeOffset.MinValue;
 
-    public UiSnapshot ScanForegroundWindow(MonitorBounds monitor, int maxElements = 32)
+    public UiSnapshot ScanForegroundWindow(MonitorBounds monitor, int maxElements = 60, bool bypassCache = false)
     {
         nint hwnd = Win32Interop.GetForegroundWindow();
         if (hwnd == nint.Zero)
@@ -51,20 +52,24 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
 
         string title = ReadWindowTitle(hwnd);
 
-        // Reuse fresh UIA snapshot (<350ms) when the same window + title is still active (0ms scan!)
-        lock (_cacheLock)
+        // Reuse very fresh UIA snapshot (<120ms) when same window + title is still active,
+        // unless caller explicitly bypassed cache after a click/menu-opening action!
+        if (!bypassCache)
         {
-            if (_cachedSnapshot is not null &&
-                _cachedHwnd == hwnd &&
-                string.Equals(_cachedTitle, title, StringComparison.Ordinal) &&
-                (DateTimeOffset.UtcNow - _cachedAtUtc).TotalMilliseconds <= 350)
+            lock (_cacheLock)
             {
-                return _cachedSnapshot;
+                if (_cachedSnapshot is not null &&
+                    _cachedHwnd == hwnd &&
+                    string.Equals(_cachedTitle, title, StringComparison.Ordinal) &&
+                    (DateTimeOffset.UtcNow - _cachedAtUtc).TotalMilliseconds <= 120)
+                {
+                    return _cachedSnapshot;
+                }
             }
         }
 
         string processName = ReadProcessName(hwnd);
-        var elements = new List<UiElementNode>(Math.Min(maxElements, 48));
+        var elements = new List<UiElementNode>(Math.Min(maxElements, 64));
 
         try
         {
@@ -108,18 +113,48 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
     {
         int monRight = monitor.Left + monitor.Width;
         int monBottom = monitor.Top + monitor.Height;
+        int chromeBoundaryY = monitor.Top + 115;
 
-        // Prioritize inputs/search boxes & page content first so browser chrome buttons don't starve web DOM inputs!
-        var inputs = new List<RawUiCandidate>();
-        var others = new List<RawUiCandidate>();
+        // 3-tier priority so top browser toolbars/tabs never starve popup MenuItems or webpage buttons:
+        // Tier 0: visible open popup MenuItems + text inputs/combos (Delete, Pin, search/composer boxes)
+        // Tier 1: page/app content controls below top browser chrome (Y > monitor.Top + 115)
+        // Tier 2: top browser toolbar/tab chrome (Y <= monitor.Top + 115)
+        var tier0MenuItems = new List<RawUiCandidate>();
+        var tier0Inputs = new List<RawUiCandidate>();
+        var tier1ContentControls = new List<RawUiCandidate>();
+        var tier2ChromeControls = new List<RawUiCandidate>();
+        var offscreenMenuRects = new List<Rect>();
+        var visibleMenuRects = new List<Rect>();
         var seenCenters = new HashSet<(int, int)>();
 
-        int limit = Math.Min(found.Count, 550);
+        int limit = Math.Min(found.Count, 850);
         for (int i = 0; i < limit; i++)
         {
             try
             {
                 AutomationElement.AutomationElementInformation info = found[i].Cached;
+                ControlType? ct = info.ControlType;
+
+                // Track closed/offscreen vs visible Menu containers so we strip Firefox/Gecko ghost context-menu items
+                // (Gecko keeps closed right-click MenuItems with IsOffscreen=false while marking their parent Menu IsOffscreen=true!)
+                if (ct == ControlType.Menu)
+                {
+                    Rect mr = info.BoundingRectangle;
+                    if (!mr.IsEmpty && !double.IsNaN(mr.Width) && !double.IsNaN(mr.Height) && mr.Width >= 20 && mr.Height >= 20)
+                    {
+                        if (info.IsOffscreen)
+                        {
+                            offscreenMenuRects.Add(mr);
+                        }
+                        else if (info.IsEnabled)
+                        {
+                            visibleMenuRects.Add(mr);
+                        }
+                    }
+
+                    continue;
+                }
+
                 if (info.IsOffscreen || !info.IsEnabled)
                 {
                     continue;
@@ -143,18 +178,28 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
                     continue;
                 }
 
+                string name = (info.Name ?? string.Empty).Trim();
+                string autoId = (info.AutomationId ?? string.Empty).Trim();
+
+                // Skip hidden Win32 top-left window "System" menu icon (22x22 at corner) so it doesn't waste #1
+                if (ct == ControlType.MenuItem &&
+                    string.Equals(name, "System", StringComparison.OrdinalIgnoreCase) &&
+                    width <= 28 && height <= 28 &&
+                    left <= monitor.Left + 8 && top <= monitor.Top + 8)
+                {
+                    continue;
+                }
+
                 // Deduplicate overlapping nested controls within a 10px bucket
                 if (!seenCenters.Add((cx / 10, cy / 10)))
                 {
                     continue;
                 }
 
-                ControlType? ct = info.ControlType;
-                string name = (info.Name ?? string.Empty).Trim();
-                string autoId = (info.AutomationId ?? string.Empty).Trim();
+                bool isMenu = ct == ControlType.MenuItem;
                 bool isInput = ct == ControlType.Edit || ct == ControlType.ComboBox;
 
-                if (!isInput && name.Length == 0 && autoId.Length == 0)
+                if (!isMenu && !isInput && name.Length == 0 && autoId.Length == 0)
                 {
                     continue;
                 }
@@ -177,13 +222,21 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
                     CenterX: cx,
                     CenterY: cy);
 
-                if (isInput)
+                if (isMenu)
                 {
-                    inputs.Add(candidate);
+                    tier0MenuItems.Add(candidate);
+                }
+                else if (isInput)
+                {
+                    tier0Inputs.Add(candidate);
+                }
+                else if (cy > chromeBoundaryY)
+                {
+                    tier1ContentControls.Add(candidate);
                 }
                 else
                 {
-                    others.Add(candidate);
+                    tier2ChromeControls.Add(candidate);
                 }
             }
             catch
@@ -191,8 +244,22 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
             }
         }
 
+        // Filter out ghost MenuItems lying inside an offscreen closed Menu container (unless covered by an open visible Menu)
+        IEnumerable<RawUiCandidate> liveMenuItems = offscreenMenuRects.Count == 0
+            ? tier0MenuItems
+            : tier0MenuItems.Where(c =>
+            {
+                bool insideOffscreen = offscreenMenuRects.Any(r => c.CenterX >= r.Left && c.CenterX <= r.Right && c.CenterY >= r.Top && c.CenterY <= r.Bottom);
+                if (!insideOffscreen)
+                {
+                    return true;
+                }
+
+                return visibleMenuRects.Any(r => c.CenterX >= r.Left && c.CenterX <= r.Right && c.CenterY >= r.Top && c.CenterY <= r.Bottom);
+            });
+
         int nextMarkId = 1;
-        foreach (RawUiCandidate c in inputs.Concat(others))
+        foreach (RawUiCandidate c in liveMenuItems.Concat(tier0Inputs).Concat(tier1ContentControls).Concat(tier2ChromeControls))
         {
             if (results.Count >= maxElements)
             {

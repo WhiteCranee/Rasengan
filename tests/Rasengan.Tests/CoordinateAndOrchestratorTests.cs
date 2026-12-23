@@ -219,6 +219,50 @@ public sealed class CoordinateAndOrchestratorTests
     }
 
     [Fact]
+    public async Task Orchestrator_ZoomRegion_CaptionIncludesGlobalCoordinateBounds()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Zooming in.",
+            [new AgentAction("z1", ActionKind.ZoomRegion, X: 540, Y: 140, Width: 120, Height: 120, Reason: "Inspect dots")],
+            "tool_calls"));
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Clicked it.",
+            [new AgentAction("d1", ActionKind.Done, Summary: "Done")],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Click the tiny menu dots");
+        await WaitUntilAsync(() => fx.Vision.CallCount == 2 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        MistralMessage zoomMsg = fx.Vision.LastMessages!.Last(static m => m.Role == "user");
+        Assert.NotNull(zoomMsg.ImageJpeg);
+        Assert.Contains("X=540..660", zoomMsg.Text);
+        Assert.Contains("Y=140..260", zoomMsg.Text);
+        Assert.Contains("cyan ruler", zoomMsg.Text);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_AfterClickAction_BypassesStaleUiCacheForFreshPopupScan()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Clicking button.",
+            [new AgentAction("c1", ActionKind.Click, MarkId: 1, Reason: "Open dropdown")],
+            "tool_calls"));
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Menu opened.",
+            [new AgentAction("d1", ActionKind.Done, Summary: "Opened")],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Open the menu");
+        await WaitUntilAsync(() => fx.Vision.CallCount == 2 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        Assert.True(fx.Uia.BypassCacheCallCount >= 1);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
     public async Task Orchestrator_AutoHealsOnMistral3230HistoryError_WithoutSurfacingFailure()
     {
         var fx = new OrchestratorFixture(AgentMode.Act);
@@ -579,12 +623,21 @@ public sealed class CoordinateAndOrchestratorTests
 
     private sealed class FakeUiaScanner : IUiAutomationScanner
     {
+        public int BypassCacheCallCount { get; private set; }
         public UiSnapshot Snapshot { get; set; } = new(
             "Home",
             "chrome",
             [new UiElementNode(1, "Search", "Edit", "search", true, false, 150, 100, 100, 40, 104, 111)]);
 
-        public UiSnapshot ScanForegroundWindow(MonitorBounds monitor, int maxElements = 80) => Snapshot;
+        public UiSnapshot ScanForegroundWindow(MonitorBounds monitor, int maxElements = 60, bool bypassCache = false)
+        {
+            if (bypassCache)
+            {
+                BypassCacheCallCount++;
+            }
+
+            return Snapshot;
+        }
     }
 
     private sealed class FakeInputController : IInputController

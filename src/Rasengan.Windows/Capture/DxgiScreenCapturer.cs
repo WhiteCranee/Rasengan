@@ -28,7 +28,8 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
     private int _activeMonitorIndex = -1;
     private int _stagingWidth;
     private int _stagingHeight;
-    private ulong _lastHash;
+    private ulong _lastCompositeHash;
+    private CursorOverlayInfo? _lastCursorInfo;
     private ScreenFrame? _lastFrame;
     private bool _disposed;
 
@@ -93,7 +94,7 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
                 return forceKeyframe ? _lastFrame : null;
             }
 
-            (byte[] jpegBytes, int outW, int outH, ulong hash) = EncodeScaledJpeg(
+            (byte[] jpegBytes, int outW, int outH, ulong rawHash) = EncodeScaledJpeg(
                 rawBitmap,
                 Math.Clamp(maxDimension, 640, 2560),
                 Math.Clamp(jpegQuality, 45, 95),
@@ -101,20 +102,27 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
                 visualMarks,
                 cursorInfo);
 
-            bool changed = forceKeyframe || hash != _lastHash || _lastFrame is null;
+            ulong marksFingerprint = visualMarks?.ComputeFingerprint() ?? 0UL;
+            ulong compositeHash = CombineVisionHash(rawHash, marksFingerprint, cursorInfo);
+
+            bool changed = forceKeyframe ||
+                           compositeHash != _lastCompositeHash ||
+                           cursorInfo != _lastCursorInfo ||
+                           _lastFrame is null;
             if (!changed)
             {
                 return _lastFrame;
             }
 
-            _lastHash = hash;
+            _lastCompositeHash = compositeHash;
+            _lastCursorInfo = cursorInfo;
             _lastFrame = new ScreenFrame(
                 JpegBytes: jpegBytes,
                 Monitor: monitor,
                 CapturedWidth: outW,
                 CapturedHeight: outH,
                 CapturedAtUtc: DateTimeOffset.UtcNow,
-                ContentHash: hash,
+                ContentHash: compositeHash,
                 IsKeyframe: forceKeyframe);
 
             return _lastFrame;
@@ -173,7 +181,20 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
 
             var srcRect = new Rectangle(relX, relY, cropW, cropH);
             using Bitmap cropped = full.Clone(srcRect, PixelFormat.Format32bppArgb);
-            (byte[] bytes, _, _, _) = EncodeScaledJpeg(cropped, maxDimension: 1280, Math.Clamp(jpegQuality, 65, 95));
+
+            // Compute exact normalized 0..1000 bounds of the actual cropped pixels so the zoom ruler is pixel-accurate
+            double denomW = Math.Max(1, monitor.Width - 1);
+            double denomH = Math.Max(1, monitor.Height - 1);
+            double zoomNormLeft = (relX / denomW) * CoordinateMapper.NormalizedScale;
+            double zoomNormTop = (relY / denomH) * CoordinateMapper.NormalizedScale;
+            double zoomNormRight = ((relX + cropW - 1) / denomW) * CoordinateMapper.NormalizedScale;
+            double zoomNormBottom = ((relY + cropH - 1) / denomH) * CoordinateMapper.NormalizedScale;
+
+            (byte[] bytes, _, _, _) = EncodeScaledJpeg(
+                cropped,
+                maxDimension: 1280,
+                Math.Clamp(jpegQuality, 65, 95),
+                zoomGlobalBounds: (zoomNormLeft, zoomNormTop, zoomNormRight, zoomNormBottom));
             return bytes;
         }
     }
@@ -188,7 +209,7 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
                 return null;
             }
 
-            var result = _duplication.AcquireNextFrame(25, out _, out IDXGIResource? desktopResource);
+            var result = _duplication.AcquireNextFrame(25, out OutduplFrameInfo frameInfo, out IDXGIResource? desktopResource);
             if (result.Failure || desktopResource is null)
             {
                 // WAIT_TIMEOUT means the desktop hasn't redrawn a new frame yet; fall back cleanly to GDI for guaranteed fresh pixels.
@@ -200,8 +221,16 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
                 return null;
             }
 
+            bool hasDesktopImage = frameInfo.LastPresentTime != 0 || frameInfo.AccumulatedFrames > 0;
             try
             {
+                if (!hasDesktopImage)
+                {
+                    // Initial DXGI AcquireNextFrame after DuplicateOutput (or pointer-only metadata update)
+                    // carries no desktop image (all-black zeroed texture) — fall back to GDI BitBlt!
+                    return null;
+                }
+
                 using ID3D11Texture2D desktopTex = desktopResource.QueryInterface<ID3D11Texture2D>();
                 _context.CopyResource(_stagingTexture, desktopTex);
             }
@@ -378,7 +407,8 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
         int jpegQuality,
         MonitorBounds? monitor = null,
         UiSnapshot? visualMarks = null,
-        CursorOverlayInfo? cursorInfo = null)
+        CursorOverlayInfo? cursorInfo = null,
+        (double Left, double Top, double Right, double Bottom)? zoomGlobalBounds = null)
     {
         double scale = Math.Min(1.0, maxDimension / (double)Math.Max(source.Width, source.Height));
         int targetW = Math.Max(1, (int)Math.Round(source.Width * scale));
@@ -402,6 +432,17 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
                 if (monitor is not null)
                 {
                     DrawVisionGroundingOverlay(g, targetW, targetH, monitor, visualMarks, cursorInfo);
+                }
+                else if (zoomGlobalBounds.HasValue)
+                {
+                    DrawZoomRulerOverlay(
+                        g,
+                        targetW,
+                        targetH,
+                        zoomGlobalBounds.Value.Left,
+                        zoomGlobalBounds.Value.Top,
+                        zoomGlobalBounds.Value.Right,
+                        zoomGlobalBounds.Value.Bottom);
                 }
 
                 using var ms = new MemoryStream(64 * 1024);
@@ -433,18 +474,38 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
         UiSnapshot? visualMarks,
         CursorOverlayInfo? cursorInfo)
     {
-        using var gridPen = new Pen(Color.FromArgb(46, 0, 220, 255), 1f);
-        using var rulerBg = new SolidBrush(Color.FromArgb(165, 10, 14, 22));
-        using var rulerFg = new SolidBrush(Color.FromArgb(235, 120, 240, 255));
+        using var majorGridPen = new Pen(Color.FromArgb(50, 0, 220, 255), 1f);
+        using var minorGridPen = new Pen(Color.FromArgb(24, 0, 220, 255), 1f);
+        using var rulerBg = new SolidBrush(Color.FromArgb(170, 10, 14, 22));
+        using var minorRulerBg = new SolidBrush(Color.FromArgb(130, 10, 14, 22));
+        using var rulerFg = new SolidBrush(Color.FromArgb(240, 130, 245, 255));
+        using var minorRulerFg = new SolidBrush(Color.FromArgb(185, 110, 225, 245));
         using var rulerFont = new Font("Consolas", 8f, FontStyle.Bold);
+        using var minorFont = new Font("Consolas", 7f, FontStyle.Regular);
 
-        // Subtle 10x10 normalized (0..1000) reference grid with crisp edge labels
+        // Fine 50-unit minor sub-gridlines (50, 150, ..., 950) cut coordinate interpolation distance in half!
+        for (int n = 50; n <= 950; n += 100)
+        {
+            float x = (float)(n / 1000.0 * imgW);
+            float y = (float)(n / 1000.0 * imgH);
+            g.DrawLine(minorGridPen, x, 0, x, imgH);
+            g.DrawLine(minorGridPen, 0, y, imgW, y);
+
+            string lbl = n.ToString();
+            g.FillRectangle(minorRulerBg, x - 10, 1, 21, 10);
+            g.DrawString(lbl, minorFont, minorRulerFg, x - 9, 0);
+
+            g.FillRectangle(minorRulerBg, 1, y - 5, 21, 10);
+            g.DrawString(lbl, minorFont, minorRulerFg, 1, y - 6);
+        }
+
+        // Major 100-unit (0..1000) reference grid with crisp edge labels
         for (int n = 100; n <= 900; n += 100)
         {
             float x = (float)(n / 1000.0 * imgW);
             float y = (float)(n / 1000.0 * imgH);
-            g.DrawLine(gridPen, x, 0, x, imgH);
-            g.DrawLine(gridPen, 0, y, imgW, y);
+            g.DrawLine(majorGridPen, x, 0, x, imgH);
+            g.DrawLine(majorGridPen, 0, y, imgW, y);
 
             string lbl = n.ToString();
             g.FillRectangle(rulerBg, x - 12, 1, 24, 12);
@@ -454,10 +515,10 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
             g.DrawString(lbl, rulerFont, rulerFg, 2, y - 6);
         }
 
-        // Draw compact numbered [#N] Set-of-Mark badges on UIA interactive controls (top 36 most relevant)
+        // Draw compact numbered [#N] Set-of-Mark badges on UIA interactive controls (top 60 prioritized controls)
         if (visualMarks is not null && visualMarks.Elements.Count > 0)
         {
-            using var boxPen = new Pen(Color.FromArgb(140, 255, 140, 0), 1.3f);
+            using var boxPen = new Pen(Color.FromArgb(145, 255, 140, 0), 1.3f);
             using var tagBg = new SolidBrush(Color.FromArgb(220, 255, 95, 0));
             using var tagFg = new SolidBrush(Color.White);
             using var tagFont = new Font("Consolas", 8.5f, FontStyle.Bold);
@@ -465,7 +526,7 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
             int drawn = 0;
             foreach (UiElementNode el in visualMarks.Elements)
             {
-                if (drawn >= 36)
+                if (drawn >= 60)
                 {
                     break;
                 }
@@ -538,28 +599,129 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
         g.DrawString(label, font, fg, tagX + 3, tagY);
     }
 
-    private static ulong ComputeFastPerceptualHash(Bitmap bmp)
+    /// <summary>
+    /// Draws exact GLOBAL 0..1000 cyan ruler gridlines onto zoom_region crops so Mistral can read
+    /// pixel-accurate global click coordinates straight off zoomed small icons and menus.
+    /// </summary>
+    private static void DrawZoomRulerOverlay(
+        Graphics g,
+        int imgW,
+        int imgH,
+        double normLeft,
+        double normTop,
+        double normRight,
+        double normBottom)
+    {
+        double spanX = Math.Max(1.0, normRight - normLeft);
+        double spanY = Math.Max(1.0, normBottom - normTop);
+
+        int stepX = spanX <= 120 ? 10 : (spanX <= 280 ? 20 : (spanX <= 460 ? 25 : 50));
+        int stepY = spanY <= 120 ? 10 : (spanY <= 280 ? 20 : (spanY <= 460 ? 25 : 50));
+
+        using var gridPen = new Pen(Color.FromArgb(72, 0, 229, 255), 1f);
+        using var rulerBg = new SolidBrush(Color.FromArgb(195, 8, 12, 20));
+        using var rulerFg = new SolidBrush(Color.FromArgb(250, 130, 248, 255));
+        using var rulerFont = new Font("Consolas", 8.5f, FontStyle.Bold);
+
+        int firstX = (int)(Math.Ceiling(normLeft / stepX) * stepX);
+        for (int nx = firstX; nx <= normRight; nx += stepX)
+        {
+            float px = (float)(((nx - normLeft) / spanX) * imgW);
+            if (px < 18 || px > imgW - 18)
+            {
+                continue;
+            }
+
+            g.DrawLine(gridPen, px, 0, px, imgH);
+            string lbl = nx.ToString();
+            float w = (lbl.Length * 7) + 6;
+            g.FillRectangle(rulerBg, px - (w / 2f), 1, w, 14);
+            g.DrawString(lbl, rulerFont, rulerFg, px - (w / 2f) + 2, 1);
+        }
+
+        int firstY = (int)(Math.Ceiling(normTop / stepY) * stepY);
+        for (int ny = firstY; ny <= normBottom; ny += stepY)
+        {
+            float py = (float)(((ny - normTop) / spanY) * imgH);
+            if (py < 18 || py > imgH - 14)
+            {
+                continue;
+            }
+
+            g.DrawLine(gridPen, 0, py, imgW, py);
+            string lbl = ny.ToString();
+            float w = (lbl.Length * 7) + 6;
+            g.FillRectangle(rulerBg, 1, py - 7, w, 14);
+            g.DrawString(lbl, rulerFont, rulerFg, 3, py - 7);
+        }
+    }
+
+    private static ulong CombineVisionHash(ulong rawHash, ulong marksFingerprint, CursorOverlayInfo? cursorInfo)
+    {
+        const ulong fnvPrime = 1099511628211UL;
+        ulong h = rawHash;
+        h ^= marksFingerprint;
+        h *= fnvPrime;
+
+        // Include Mistral's own cursor position (NOT the user's mouse!) so post-click frames always give
+        // Mistral live visual feedback showing where [MISTRAL] landed, while user mouse jitter doesn't spam uploads.
+        if (cursorInfo?.MistralNormX is int mx && cursorInfo.MistralNormY is int my)
+        {
+            h ^= (ulong)(((mx & 0x3FF) << 10) | (my & 0x3FF) | 0x400000);
+            h *= fnvPrime;
+        }
+
+        return h == 0 ? 1UL : h;
+    }
+
+    private static unsafe ulong ComputeFastPerceptualHash(Bitmap bmp)
     {
         const ulong fnvOffset = 14695981039346656037UL;
         const ulong fnvPrime = 1099511628211UL;
         ulong hash = fnvOffset;
 
-        int stepX = Math.Max(1, bmp.Width / 24);
-        int stepY = Math.Max(1, bmp.Height / 16);
-
-        for (int y = stepY / 2; y < bmp.Height; y += stepY)
+        int width = bmp.Width;
+        int height = bmp.Height;
+        if (width <= 0 || height <= 0)
         {
-            for (int x = stepX / 2; x < bmp.Width; x += stepX)
-            {
-                Color px = bmp.GetPixel(x, y);
-                // Quantize slightly to ignore 1-bit cursor/subpixel jitter
-                uint q = (uint)(((px.R >> 4) << 8) | ((px.G >> 4) << 4) | (px.B >> 4));
-                hash ^= q;
-                hash *= fnvPrime;
-            }
+            return hash;
         }
 
-        return hash;
+        // Dense 48x27 LockBits sampling (<0.05 ms) reliably detects narrow dropdown menus, popups, and hover changes
+        int stepX = Math.Max(1, width / 48);
+        int stepY = Math.Max(1, height / 27);
+
+        BitmapData data = bmp.LockBits(
+            new Rectangle(0, 0, width, height),
+            ImageLockMode.ReadOnly,
+            PixelFormat.Format24bppRgb);
+
+        try
+        {
+            byte* basePtr = (byte*)data.Scan0;
+            int stride = data.Stride;
+
+            for (int y = stepY / 2; y < height; y += stepY)
+            {
+                byte* row = basePtr + (y * stride);
+                for (int x = stepX / 2; x < width; x += stepX)
+                {
+                    int off = x * 3;
+                    uint b = (uint)(row[off] >> 3);
+                    uint g = (uint)(row[off + 1] >> 3);
+                    uint r = (uint)(row[off + 2] >> 3);
+                    uint q = (r << 10) | (g << 5) | b;
+                    hash ^= q;
+                    hash *= fnvPrime;
+                }
+            }
+        }
+        finally
+        {
+            bmp.UnlockBits(data);
+        }
+
+        return hash == 0 ? 1UL : hash;
     }
 
     private void ReleaseDxgiResources()

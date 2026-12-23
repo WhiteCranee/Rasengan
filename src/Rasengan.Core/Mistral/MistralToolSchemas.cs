@@ -14,8 +14,8 @@ public static class MistralToolSchemas
               - TWO INDEPENDENT CURSORS: Screenshots mark your cyan cursor as [MISTRAL] and the user's physical mouse as [USER], with exact 0..1000 coordinates in `Cursors: MISTRAL=(x,y) | USER=(x,y)`.
                 * Moving/clicking controls ONLY your [MISTRAL] cursor and restores the user's [USER] mouse automatically.
                 * When the user says "click here", "where my mouse is", or "what am I pointing at", target the [USER] coordinates! Never confuse [MISTRAL] with [USER].
-              - Screenshots also carry a cyan 0..1000 coordinate grid + orange numbered boxes matching `#N` UI marks. Browser chrome is Y=0..90; web content starts below Y=90.
-              - Prefer `mark_id` when an orange box matches; otherwise read exact `(x,y)` from the cyan grid.
+              - Screenshots also carry a fine 50-unit cyan 0..1000 coordinate grid + orange numbered boxes matching `#N` UI marks. Browser chrome is Y=0..90; web content starts below Y=90.
+              - Prefer `mark_id` when an orange box matches; otherwise read exact `(x,y)` from the cyan grid. For tiny/crowded icons, call `zoom_region`—the zoomed crop carries exact global 0..1000 cyan ruler labels you can read directly.
               - Do NOT press `Esc` before clicking a text input/composer unless dismissing an open menu/popup.
               - BATCH predictable actions in ONE turn (e.g. `click` + `press_hotkey(["Ctrl","A"])` + `type_text("query\n")` + `done`). Omit `done` ONLY when you must inspect newly loaded page content first.
               - Ignore the floating spinning Rasengan orb and your cyan `MISTRAL` cursor overlay—both are 100% click-through.

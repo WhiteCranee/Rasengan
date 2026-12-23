@@ -117,22 +117,44 @@ public sealed class Win32InputController : IInputController
             try
             {
                 bool hasUserPos = Win32Interop.GetCursorPos(out Win32Interop.POINT userStart);
+                int totalUserDx = 0;
+                int totalUserDy = 0;
+                bool lastPinExact = false;
 
-                // Synchronous pixel-exact cursor positioning eliminates async SendInput/GetCursorPos race
-                // and prevents any multi-monitor 0..65535 quantization drift or cursor flinging!
-                Win32Interop.SetCursorPos(physicalX, physicalY);
-                bool hasExactLanded = Win32Interop.GetCursorPos(out Win32Interop.POINT exactLanded) &&
-                                      Math.Abs(exactLanded.X - physicalX) <= 2 &&
-                                      Math.Abs(exactLanded.Y - physicalY) <= 2;
+                // Re-pin OS cursor to exact physical pixel right before DOWN and right before UP so concurrent
+                // physical user mouse movement can never knock Mistral off-target or turn a click into a drag,
+                // while accumulating genuine user motion deltas to restore the user's cursor seamlessly.
+                void PinToTargetAndAccumulateUserDrift()
+                {
+                    if (lastPinExact && Win32Interop.GetCursorPos(out Win32Interop.POINT cur))
+                    {
+                        int dx = cur.X - physicalX;
+                        int dy = cur.Y - physicalY;
+                        if (Math.Abs(dx) < 180 && Math.Abs(dy) < 180)
+                        {
+                            totalUserDx += dx;
+                            totalUserDy += dy;
+                        }
+                    }
 
-                // Brief hover settle so browsers (Firefox/Chrome/Electron/React) update hit-test target
+                    Win32Interop.SetCursorPos(physicalX, physicalY);
+                    lastPinExact = Win32Interop.GetCursorPos(out Win32Interop.POINT landed) &&
+                                   Math.Abs(landed.X - physicalX) <= 2 &&
+                                   Math.Abs(landed.Y - physicalY) <= 2;
+                }
+
+                // Initial synchronous pixel-exact hover settle so browsers (Firefox/Chrome/Electron/React) update hit-test target
+                PinToTargetAndAccumulateUserDrift();
                 await Task.Delay(6, ct).ConfigureAwait(false);
 
                 for (int i = 0; i < count; i++)
                 {
                     ct.ThrowIfCancellationRequested();
+                    PinToTargetAndAccumulateUserDrift();
                     SendMouseBatch([MakeButtonInput(downFlag)]);
+
                     await Task.Delay(14, ct).ConfigureAwait(false);
+                    PinToTargetAndAccumulateUserDrift();
                     SendMouseBatch([MakeButtonInput(upFlag)]);
 
                     if (i + 1 < count)
@@ -146,7 +168,18 @@ public sealed class Win32InputController : IInputController
 
                 if (hasUserPos)
                 {
-                    RestoreUserCursorWithMotionCompensation(userStart, exactLanded, hasExactLanded);
+                    if (lastPinExact && Win32Interop.GetCursorPos(out Win32Interop.POINT afterWait))
+                    {
+                        int dx = afterWait.X - physicalX;
+                        int dy = afterWait.Y - physicalY;
+                        if (Math.Abs(dx) < 180 && Math.Abs(dy) < 180)
+                        {
+                            totalUserDx += dx;
+                            totalUserDy += dy;
+                        }
+                    }
+
+                    RestoreUserCursorAt(userStart.X + totalUserDx, userStart.Y + totalUserDy);
                 }
             }
             finally
@@ -434,7 +467,20 @@ public sealed class Win32InputController : IInputController
 
                 if (hasUserPos)
                 {
-                    RestoreUserCursorWithMotionCompensation(userStart, exactLanded, hasExactLanded);
+                    int restoreX = userStart.X;
+                    int restoreY = userStart.Y;
+                    if (hasExactLanded && Win32Interop.GetCursorPos(out Win32Interop.POINT afterWait))
+                    {
+                        int dx = afterWait.X - exactLanded.X;
+                        int dy = afterWait.Y - exactLanded.Y;
+                        if (Math.Abs(dx) < 180 && Math.Abs(dy) < 180)
+                        {
+                            restoreX += dx;
+                            restoreY += dy;
+                        }
+                    }
+
+                    RestoreUserCursorAt(restoreX, restoreY);
                 }
             }
             finally
@@ -539,35 +585,16 @@ public sealed class Win32InputController : IInputController
         }
     }
 
-    private static void RestoreUserCursorWithMotionCompensation(
-        Win32Interop.POINT userStart,
-        Win32Interop.POINT exactLandedAtTarget,
-        bool hasExactLanded)
+    private static void RestoreUserCursorAt(int targetX, int targetY)
     {
-        int restoreX = userStart.X;
-        int restoreY = userStart.Y;
-
-        if (hasExactLanded && Win32Interop.GetCursorPos(out Win32Interop.POINT afterWait))
-        {
-            int dx = afterWait.X - exactLandedAtTarget.X;
-            int dy = afterWait.Y - exactLandedAtTarget.Y;
-
-            // Only apply genuine physical user mouse movement recorded after synchronous SetCursorPos(target)
-            if (Math.Abs(dx) < 220 && Math.Abs(dy) < 220)
-            {
-                restoreX += dx;
-                restoreY += dy;
-            }
-        }
-
         int vLeft = Win32Interop.GetSystemMetrics(Win32Interop.SM_XVIRTUALSCREEN);
         int vTop = Win32Interop.GetSystemMetrics(Win32Interop.SM_YVIRTUALSCREEN);
         int vRight = vLeft + Math.Max(1, Win32Interop.GetSystemMetrics(Win32Interop.SM_CXVIRTUALSCREEN)) - 1;
         int vBottom = vTop + Math.Max(1, Win32Interop.GetSystemMetrics(Win32Interop.SM_CYVIRTUALSCREEN)) - 1;
 
         Win32Interop.SetCursorPos(
-            Math.Clamp(restoreX, vLeft, vRight),
-            Math.Clamp(restoreY, vTop, vBottom));
+            Math.Clamp(targetX, vLeft, vRight),
+            Math.Clamp(targetY, vTop, vBottom));
     }
 
     private static nint ResolveTargetWindowAtPoint(int physicalX, int physicalY)

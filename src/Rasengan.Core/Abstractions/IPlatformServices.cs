@@ -25,7 +25,7 @@ public interface IScreenCapturer : IDisposable
 
 public interface IUiAutomationScanner
 {
-    UiSnapshot ScanForegroundWindow(MonitorBounds monitor, int maxElements = 80);
+    UiSnapshot ScanForegroundWindow(MonitorBounds monitor, int maxElements = 60, bool bypassCache = false);
 }
 
 public interface IInputController

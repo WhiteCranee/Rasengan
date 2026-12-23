@@ -1415,8 +1415,14 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
 
                 if (didMutatingAction)
                 {
+                    lock (_hotCacheLock)
+                    {
+                        _hotFrame = null;
+                        _hotSnapshot = null;
+                    }
+
                     await Task.Delay(didNavigationOrEnter ? 190 : 55, ct).ConfigureAwait(false);
-                    (frame, snapshot, stepUiMs, stepCapMs) = CaptureContextWithTiming(forceKeyframe: false);
+                    (frame, snapshot, stepUiMs, stepCapMs) = CaptureContextWithTiming(forceKeyframe: false, bypassUiCache: true);
                     stepUiReused = false;
                 }
                 else
@@ -1686,7 +1692,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 return (
                     new JsonObject { ["ok"] = crop is not null, ["region"] = $"{nx},{ny} {nw}x{nh}" },
                     crop,
-                    $"High-resolution zoom of region ({nx},{ny}) size ({nw}x{nh}) in normalized 0..1000 space.",
+                    $"High-resolution zoom of global region X={nx}..{Math.Min(1000, nx + nw)}, Y={ny}..{Math.Min(1000, ny + nh)} (0..1000 space). Read exact global (x,y) click coordinates directly from the cyan ruler labels on this crop.",
                     false);
             }
 
@@ -1934,7 +1940,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         {
             if (_hotFrame is not null &&
                 _hotSnapshot is not null &&
-                (DateTimeOffset.UtcNow - _hotCapturedAtUtc).TotalMilliseconds <= 900)
+                (DateTimeOffset.UtcNow - _hotCapturedAtUtc).TotalMilliseconds <= 350)
             {
                 return (_hotFrame, _hotSnapshot, 0, 0, true);
             }
@@ -1973,14 +1979,19 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         });
     }
 
-    private (ScreenFrame? Frame, UiSnapshot Snapshot, long UiMs, long CapMs) CaptureContextWithTiming(bool forceKeyframe)
+    private (ScreenFrame? Frame, UiSnapshot Snapshot, long UiMs, long CapMs) CaptureContextWithTiming(
+        bool forceKeyframe,
+        bool bypassUiCache = false)
     {
         int maxDim = _settings.SubscriptionOnlyMode
             ? Math.Min(_settings.CaptureMaxDimension, 1024)
             : _settings.CaptureMaxDimension;
 
         var uiSw = Stopwatch.StartNew();
-        UiSnapshot snapshot = _uia.ScanForegroundWindow(_activeMonitor, maxElements: 32);
+        UiSnapshot snapshot = _uia.ScanForegroundWindow(
+            _activeMonitor,
+            maxElements: 60,
+            bypassCache: bypassUiCache || forceKeyframe);
         uiSw.Stop();
 
         var capSw = Stopwatch.StartNew();
@@ -2072,7 +2083,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         if (snapshot.Elements.Count > 0)
         {
             sb.AppendLine("Marks:");
-            int count = Math.Min(snapshot.Elements.Count, 32);
+            int count = Math.Min(snapshot.Elements.Count, 60);
             for (int i = 0; i < count; i++)
             {
                 UiElementNode el = snapshot.Elements[i];

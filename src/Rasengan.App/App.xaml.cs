@@ -20,6 +20,13 @@ namespace Rasengan.App;
 
 public partial class App : Application
 {
+    static App()
+    {
+        // Enforce Per-Monitor DPI V2 before any WPF/WinForms window is created so Screen.AllScreens,
+        // GetCursorPos, SetCursorPos, UIA bounds, and DXGI capture all share exact physical pixels on any DPI scale.
+        System.Windows.Forms.Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+    }
+
     private Mutex? _singleInstanceMutex;
     private NotifyIcon? _trayIcon;
     private ToolStripMenuItem? _wakeWordTrayItem;
