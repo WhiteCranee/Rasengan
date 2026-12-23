@@ -102,6 +102,14 @@ public sealed class MistralProtocolTests
         Assert.Contains("\"turn_detection\"", updateJson);
         Assert.Contains("\"min_silence_ms\":260", updateJson);
 
+        // Enforce Voxtral Realtime invariant: start_threshold >= eager_end_threshold > end_threshold
+        JsonObject parsedUpdate = JsonNode.Parse(updateJson)!.AsObject();
+        JsonObject td = parsedUpdate["session"]!["turn_detection"]!.AsObject();
+        double startT = td["start_threshold"]!.GetValue<double>();
+        double eagerT = td["eager_end_threshold"]!.GetValue<double>();
+        double endT = td["end_threshold"]!.GetValue<double>();
+        Assert.True(startT >= eagerT && eagerT > endT);
+
         var stt = new VoxtralRealtimeSttClient();
         bool started = false;
         bool stopped = false;

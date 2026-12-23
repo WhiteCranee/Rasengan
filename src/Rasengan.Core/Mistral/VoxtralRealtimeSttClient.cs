@@ -180,7 +180,7 @@ public sealed class VoxtralRealtimeSttClient : IVoxtralSttClient
                 ["turn_detection"] = new JsonObject
                 {
                     ["start_threshold"] = 0.50,
-                    ["eager_end_threshold"] = 0.62,
+                    ["eager_end_threshold"] = 0.50,
                     ["end_threshold"] = 0.35,
                     ["min_silence_ms"] = 260,
                     ["end_timeout_ms"] = 1400
