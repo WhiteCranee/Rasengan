@@ -10,37 +10,34 @@
         ShowActivated="False"
         ResizeMode="NoResize"
         SizeToContent="WidthAndHeight"
-        IsHitTestVisible="False">
-    <!-- Left-middle floating big-font AI answer (zero chat box, zero status noise, 100% click-through, OBS-visible) -->
-    <Border x:Name="OneLinerRoot"
-            Background="#A8050912"
-            CornerRadius="12"
-            Padding="16,11"
-            Margin="6"
-            MaxWidth="440"
-            Opacity="0"
-            IsHitTestVisible="False">
-        <Grid>
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
-            <Border x:Name="AccentBar"
-                    Width="4"
-                    CornerRadius="2"
-                    Background="#FF38E8FF"
-                    Margin="0,3,14,3" />
-            <TextBlock x:Name="LineText"
-                       Grid.Column="1"
-                       Text=""
-                       Foreground="#FFF8FAFC"
-                       FontFamily="Segoe UI Variable Display, Segoe UI"
-                       FontSize="24"
-                       FontWeight="Bold"
-                       TextWrapping="Wrap"
-                       MaxWidth="386"
-                       LineHeight="31"
-                       VerticalAlignment="Center" />
-        </Grid>
-    </Border>
+        IsHitTestVisible="False"
+        TextOptions.TextFormattingMode="Ideal"
+        TextOptions.TextRenderingMode="Auto">
+    <!-- Pure Apple-style floating typography: zero box, zero background, zero borders — just crisp text typing character-by-character -->
+    <Grid x:Name="TextRoot"
+          Background="Transparent"
+          Margin="16,12,24,16"
+          Opacity="0"
+          IsHitTestVisible="False">
+        <TextBlock x:Name="LineText"
+                   Text=""
+                   Foreground="#FFFBFDFE"
+                   FontFamily="Segoe UI Variable Display, Helvetica Neue, Segoe UI"
+                   FontSize="27"
+                   FontWeight="Medium"
+                   TextWrapping="Wrap"
+                   MaxWidth="420"
+                   LineHeight="35"
+                   LineStackingStrategy="BlockLineHeight"
+                   HorizontalAlignment="Left"
+                   VerticalAlignment="Top">
+            <TextBlock.Effect>
+                <DropShadowEffect Color="#FF000000"
+                                  BlurRadius="14"
+                                  ShadowDepth="1.5"
+                                  Direction="270"
+                                  Opacity="0.82" />
+            </TextBlock.Effect>
+        </TextBlock>
+    </Grid>
 </Window>

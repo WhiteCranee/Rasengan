@@ -10,15 +10,14 @@ using Color = System.Windows.Media.Color;
 namespace Rasengan.App.Views;
 
 /// <summary>
-/// Clean big-font AI answer display floating on the left-middle side of the screen
-/// (e.g. "I did it.", "Can't do that.", "What should I do?").
-/// Zero chat window, zero "Listening"/"Thinking" noise, 100% click-through, OBS-visible, and TopMost-protected.
+/// Pure Apple-style floating left-middle typography — zero box, zero background, zero clutter.
+/// Smoothly types Rasengan's short answer character-by-character and dissolves away cleanly.
+/// 100% click-through, OBS-visible, and TopMost-protected.
 /// </summary>
 public partial class SideStatusWindow : Window
 {
-    private static readonly SolidColorBrush BarCyan = Freeze(Color.FromRgb(56, 232, 255));
-    private static readonly SolidColorBrush BarRed = Freeze(Color.FromRgb(248, 113, 113));
-    private static readonly SolidColorBrush BarOrange = Freeze(Color.FromRgb(255, 152, 42));
+    private static readonly SolidColorBrush TextWhite = Freeze(Color.FromRgb(251, 253, 254));
+    private static readonly SolidColorBrush TextErrorSoft = Freeze(Color.FromRgb(255, 196, 196));
 
     private static SolidColorBrush Freeze(Color c)
     {
@@ -27,10 +26,15 @@ public partial class SideStatusWindow : Window
         return b;
     }
 
+    private readonly DispatcherTimer _typeTimer;
     private readonly DispatcherTimer _hideTimer;
     private nint _hwnd;
     private bool _excludeFromCapture;
     private bool _closing;
+    private string _fullTargetText = string.Empty;
+    private int _typedLength;
+    private bool _pendingPersistent;
+    private double _pendingHoldSeconds = 5.5;
     private MonitorBounds _monitor = new(0, "PRIMARY", 0, 0, 1920, 1080, 1.0, true);
 
     public SideStatusWindow()
@@ -41,9 +45,14 @@ public partial class SideStatusWindow : Window
             _hwnd = new WindowInteropHelper(this).Handle;
             Win32Interop.ApplyClickThroughAndCaptureExclusion(_hwnd, clickThrough: true, excludeFromCapture: _excludeFromCapture);
         };
-        SizeChanged += (_, _) => DockLeftMiddle();
 
-        _hideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6.0) };
+        _typeTimer = new DispatcherTimer(DispatcherPriority.Render)
+        {
+            Interval = TimeSpan.FromMilliseconds(18)
+        };
+        _typeTimer.Tick += OnTypeCharacterTick;
+
+        _hideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5.5) };
         _hideTimer.Tick += (_, _) =>
         {
             _hideTimer.Stop();
@@ -74,7 +83,7 @@ public partial class SideStatusWindow : Window
         AgentPhase phase,
         string orbTheme,
         bool persistent = false,
-        double durationSeconds = 6.0)
+        double durationSeconds = 5.5)
     {
         if (_closing)
         {
@@ -94,14 +103,17 @@ public partial class SideStatusWindow : Window
                 return;
             }
 
+            _typeTimer.Stop();
+            _hideTimer.Stop();
+
             bool isError = phase is AgentPhase.Error or AgentPhase.AwaitingApproval;
-            bool isFlame = string.Equals(orbTheme, "MistralFlame", StringComparison.OrdinalIgnoreCase);
+            LineText.Foreground = isError ? TextErrorSoft : TextWhite;
 
-            AccentBar.Background = isError
-                ? BarRed
-                : isFlame ? BarOrange : BarCyan;
-
-            LineText.Text = clean;
+            _fullTargetText = clean;
+            _typedLength = 0;
+            _pendingPersistent = persistent;
+            _pendingHoldSeconds = Math.Clamp(durationSeconds, 2.5, 12.0);
+            LineText.Text = string.Empty;
 
             if (!IsVisible)
             {
@@ -114,28 +126,66 @@ public partial class SideStatusWindow : Window
                 Win32Interop.ApplyClickThroughAndCaptureExclusion(_hwnd, clickThrough: true, excludeFromCapture: _excludeFromCapture);
             }
 
-            UpdateLayout();
+            // Anchor top-left ONCE before typing starts so text never jumps vertically as characters wrap
             DockLeftMiddle();
             Win32Interop.EnsureTopMostNoActivate(_hwnd, force: true);
 
-            OneLinerRoot.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(160)));
-
-            _hideTimer.Stop();
-            if (!persistent)
+            TextRoot.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(140))
             {
-                _hideTimer.Interval = TimeSpan.FromSeconds(Math.Clamp(durationSeconds, 2.0, 12.0));
-                _hideTimer.Start();
-            }
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            });
+
+            _typeTimer.Interval = TimeSpan.FromMilliseconds(18);
+            _typeTimer.Start();
+            // Emit first character immediately for zero-lag response
+            OnTypeCharacterTick(null, EventArgs.Empty);
         });
+    }
+
+    private void OnTypeCharacterTick(object? sender, EventArgs e)
+    {
+        if (_closing)
+        {
+            _typeTimer.Stop();
+            return;
+        }
+
+        if (_typedLength < _fullTargetText.Length)
+        {
+            _typedLength++;
+            char ch = _fullTargetText[_typedLength - 1];
+            LineText.Text = _fullTargetText[.._typedLength];
+
+            // Subtle Apple-like natural rhythm: crisp 18ms flow with gentle micro-breath on punctuation
+            int nextDelayMs = ch switch
+            {
+                '.' or '!' or '?' => 62,
+                ',' or ';' or '—' or '–' => 42,
+                ' ' => 14,
+                _ => 18
+            };
+            _typeTimer.Interval = TimeSpan.FromMilliseconds(nextDelayMs);
+            return;
+        }
+
+        _typeTimer.Stop();
+
+        if (!_pendingPersistent)
+        {
+            _hideTimer.Interval = TimeSpan.FromSeconds(_pendingHoldSeconds);
+            _hideTimer.Start();
+        }
     }
 
     public void HideImmediately()
     {
         Dispatcher.BeginInvoke(() =>
         {
+            _typeTimer.Stop();
             _hideTimer.Stop();
-            OneLinerRoot.BeginAnimation(OpacityProperty, null);
-            OneLinerRoot.Opacity = 0.0;
+            TextRoot.BeginAnimation(OpacityProperty, null);
+            TextRoot.Opacity = 0.0;
+            LineText.Text = string.Empty;
             if (IsVisible)
             {
                 Hide();
@@ -154,20 +204,25 @@ public partial class SideStatusWindow : Window
     public void PrepareForClose()
     {
         _closing = true;
+        _typeTimer.Stop();
         _hideTimer.Stop();
     }
 
     private void FadeOutAndHide()
     {
-        var anim = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(260));
+        var anim = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(380))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
         anim.Completed += (_, _) =>
         {
-            if (OneLinerRoot.Opacity <= 0.02 && IsVisible)
+            if (TextRoot.Opacity <= 0.02 && IsVisible)
             {
+                LineText.Text = string.Empty;
                 Hide();
             }
         };
-        OneLinerRoot.BeginAnimation(OpacityProperty, anim);
+        TextRoot.BeginAnimation(OpacityProperty, anim);
     }
 
     private void DockLeftMiddle()
@@ -177,9 +232,8 @@ public partial class SideStatusWindow : Window
         double monTop = _monitor.Top / scale;
         double monH = _monitor.Height / scale;
 
-        double winH = ActualHeight > 0 ? ActualHeight : 64.0;
-        Left = monLeft + 26.0;
-        Top = monTop + Math.Max(80.0, (monH - winH) * 0.45);
+        Left = monLeft + 24.0;
+        Top = monTop + Math.Max(100.0, monH * 0.44);
     }
 
     private static string CleanAnswerLine(string raw)
