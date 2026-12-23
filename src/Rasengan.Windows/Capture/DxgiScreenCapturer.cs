@@ -499,7 +499,8 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
             g.DrawString(lbl, minorFont, minorRulerFg, 1, y - 6);
         }
 
-        // Major 100-unit (0..1000) reference grid with crisp edge labels
+        // Major 100-unit (0..1000) reference grid with crisp 4-edge labels (top, bottom, left, right)
+        // so bottom-right elements can be read directly off the nearest edge without tracing across the screen!
         for (int n = 100; n <= 900; n += 100)
         {
             float x = (float)(n / 1000.0 * imgW);
@@ -508,25 +509,31 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
             g.DrawLine(majorGridPen, 0, y, imgW, y);
 
             string lbl = n.ToString();
+            // Top & bottom X ticks
             g.FillRectangle(rulerBg, x - 12, 1, 24, 12);
             g.DrawString(lbl, rulerFont, rulerFg, x - 11, 1);
+            g.FillRectangle(rulerBg, x - 12, Math.Max(0, imgH - 13), 24, 12);
+            g.DrawString(lbl, rulerFont, rulerFg, x - 11, Math.Max(0, imgH - 13));
 
+            // Left & right Y ticks
             g.FillRectangle(rulerBg, 1, y - 6, 24, 12);
             g.DrawString(lbl, rulerFont, rulerFg, 2, y - 6);
+            g.FillRectangle(rulerBg, Math.Max(0, imgW - 25), y - 6, 24, 12);
+            g.DrawString(lbl, rulerFont, rulerFg, Math.Max(0, imgW - 24), y - 6);
         }
 
-        // Draw compact numbered [#N] Set-of-Mark badges on UIA interactive controls (top 60 prioritized controls)
+        // Draw compact numbered [#N] Set-of-Mark badges on UIA interactive controls (top 80 prioritized controls)
         if (visualMarks is not null && visualMarks.Elements.Count > 0)
         {
-            using var boxPen = new Pen(Color.FromArgb(145, 255, 140, 0), 1.3f);
-            using var tagBg = new SolidBrush(Color.FromArgb(220, 255, 95, 0));
+            using var boxPen = new Pen(Color.FromArgb(140, 255, 140, 0), 1.2f);
+            using var tagBg = new SolidBrush(Color.FromArgb(215, 255, 95, 0));
             using var tagFg = new SolidBrush(Color.White);
-            using var tagFont = new Font("Consolas", 8.5f, FontStyle.Bold);
+            using var tagFont = new Font("Consolas", 8f, FontStyle.Bold);
 
             int drawn = 0;
             foreach (UiElementNode el in visualMarks.Elements)
             {
-                if (drawn >= 60)
+                if (drawn >= 80)
                 {
                     break;
                 }
@@ -637,13 +644,18 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
             float w = (lbl.Length * 7) + 6;
             g.FillRectangle(rulerBg, px - (w / 2f), 1, w, 14);
             g.DrawString(lbl, rulerFont, rulerFg, px - (w / 2f) + 2, 1);
+            if (imgH >= 200)
+            {
+                g.FillRectangle(rulerBg, px - (w / 2f), imgH - 15, w, 14);
+                g.DrawString(lbl, rulerFont, rulerFg, px - (w / 2f) + 2, imgH - 15);
+            }
         }
 
         int firstY = (int)(Math.Ceiling(normTop / stepY) * stepY);
         for (int ny = firstY; ny <= normBottom; ny += stepY)
         {
             float py = (float)(((ny - normTop) / spanY) * imgH);
-            if (py < 18 || py > imgH - 14)
+            if (py < 18 || py > imgH - 18)
             {
                 continue;
             }
@@ -653,6 +665,11 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
             float w = (lbl.Length * 7) + 6;
             g.FillRectangle(rulerBg, 1, py - 7, w, 14);
             g.DrawString(lbl, rulerFont, rulerFg, 3, py - 7);
+            if (imgW >= 240)
+            {
+                g.FillRectangle(rulerBg, imgW - w - 1, py - 7, w, 14);
+                g.DrawString(lbl, rulerFont, rulerFg, imgW - w + 1, py - 7);
+            }
         }
     }
 

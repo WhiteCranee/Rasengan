@@ -263,6 +263,84 @@ public sealed class CoordinateAndOrchestratorTests
     }
 
     [Fact]
+    public async Task Orchestrator_ClickWithTargetText_SnapsToExactLiveElementAndReturnsNormalizedCoords()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Uia.TextMatchResult = new UiElementNode(
+            MarkId: 0,
+            Name: "Post",
+            ControlType: "Button",
+            AutomationId: "tweetButton",
+            IsEnabled: true,
+            IsPassword: false,
+            Left: 400,
+            Top: 810,
+            Width: 96,
+            Height: 50,
+            NormalizedX: 233,
+            NormalizedY: 774);
+
+        // Even if Mistral's approximate (x,y) is 80+ pixels away from Post, target_text snaps dead-center to (448, 835)!
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Posting now.",
+            [new AgentAction("c1", ActionKind.Click, X: 260, Y: 740, Reason: "Click Post", TargetText: "Post")],
+            "tool_calls"));
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Posted!",
+            [new AgentAction("d1", ActionKind.Done, Summary: "Posted")],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Click Post");
+        await WaitUntilAsync(() => fx.Vision.CallCount == 2 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        Assert.Single(fx.Input.Clicks);
+        Assert.Equal((448, 835), (fx.Input.Clicks[0].X, fx.Input.Clicks[0].Y));
+
+        // Verify tool result returns NORMALIZED 0..1000 coords (233, 774), NEVER raw physical pixels (448, 835)!
+        MistralMessage toolMsg = fx.Vision.LastMessages!.First(static m => m.Role == "tool" && m.ToolCallId == "c1");
+        Assert.Contains("\"x\":233", toolMsg.Text);
+        Assert.Contains("\"y\":774", toolMsg.Text);
+        Assert.Contains("\"clicked_element\":\"Post\"", toolMsg.Text);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_ClickNearTinyIcon_MagneticallySnapsToExactIconCenter()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Uia.SmallSnapResult = new UiElementNode(
+            MarkId: 0,
+            Name: "More",
+            ControlType: "Button",
+            AutomationId: "caret",
+            IsEnabled: true,
+            IsPassword: false,
+            Left: 1126,
+            Top: 170,
+            Width: 28,
+            Height: 28,
+            NormalizedX: 594,
+            NormalizedY: 170);
+
+        // Mistral clicks 14px off-center; magnetic snap locks onto exact More button center (1140, 184)
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Opening post menu.",
+            [new AgentAction("c1", ActionKind.Click, X: 587, Y: 170, Reason: "More options")],
+            "tool_calls"));
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Opened.",
+            [new AgentAction("d1", ActionKind.Done, Summary: "Opened")],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Open post options");
+        await WaitUntilAsync(() => fx.Vision.CallCount == 2 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        Assert.Single(fx.Input.Clicks);
+        Assert.Equal((1140, 184), (fx.Input.Clicks[0].X, fx.Input.Clicks[0].Y));
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
     public async Task Orchestrator_AutoHealsOnMistral3230HistoryError_WithoutSurfacingFailure()
     {
         var fx = new OrchestratorFixture(AgentMode.Act);
@@ -624,12 +702,14 @@ public sealed class CoordinateAndOrchestratorTests
     private sealed class FakeUiaScanner : IUiAutomationScanner
     {
         public int BypassCacheCallCount { get; private set; }
+        public UiElementNode? TextMatchResult { get; set; }
+        public UiElementNode? SmallSnapResult { get; set; }
         public UiSnapshot Snapshot { get; set; } = new(
             "Home",
             "chrome",
             [new UiElementNode(1, "Search", "Edit", "search", true, false, 150, 100, 100, 40, 104, 111)]);
 
-        public UiSnapshot ScanForegroundWindow(MonitorBounds monitor, int maxElements = 60, bool bypassCache = false)
+        public UiSnapshot ScanForegroundWindow(MonitorBounds monitor, int maxElements = 80, bool bypassCache = false)
         {
             if (bypassCache)
             {
@@ -638,6 +718,12 @@ public sealed class CoordinateAndOrchestratorTests
 
             return Snapshot;
         }
+
+        public UiElementNode? FindElementByText(MonitorBounds monitor, string targetText, int? nearPhysicalX = null, int? nearPhysicalY = null) =>
+            TextMatchResult;
+
+        public UiElementNode? FindNearestSmallControl(MonitorBounds monitor, int physicalX, int physicalY, int maxSnapRadiusPx = 22) =>
+            SmallSnapResult;
     }
 
     private sealed class FakeInputController : IInputController

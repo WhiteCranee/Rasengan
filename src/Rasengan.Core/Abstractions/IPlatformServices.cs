@@ -25,7 +25,19 @@ public interface IScreenCapturer : IDisposable
 
 public interface IUiAutomationScanner
 {
-    UiSnapshot ScanForegroundWindow(MonitorBounds monitor, int maxElements = 60, bool bypassCache = false);
+    UiSnapshot ScanForegroundWindow(MonitorBounds monitor, int maxElements = 80, bool bypassCache = false);
+
+    UiElementNode? FindElementByText(
+        MonitorBounds monitor,
+        string targetText,
+        int? nearPhysicalX = null,
+        int? nearPhysicalY = null) => null;
+
+    UiElementNode? FindNearestSmallControl(
+        MonitorBounds monitor,
+        int physicalX,
+        int physicalY,
+        int maxSnapRadiusPx = 22) => null;
 }
 
 public interface IInputController

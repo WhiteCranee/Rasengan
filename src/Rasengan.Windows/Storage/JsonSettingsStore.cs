@@ -63,15 +63,15 @@ public sealed class JsonSettingsStore : ISettingsStore
                         dirty = true;
                     }
 
-                    if (loaded.CaptureMaxDimension > 1024 || loaded.CaptureMaxDimension < 960)
+                    if (loaded.CaptureMaxDimension > 1600 || loaded.CaptureMaxDimension < 960)
                     {
-                        loaded.CaptureMaxDimension = 1024;
+                        loaded.CaptureMaxDimension = 1280;
                         dirty = true;
                     }
 
-                    if (loaded.JpegQuality > 68)
+                    if (loaded.JpegQuality > 88 || loaded.JpegQuality < 55)
                     {
-                        loaded.JpegQuality = 64;
+                        loaded.JpegQuality = 76;
                         dirty = true;
                     }
 
@@ -89,9 +89,9 @@ public sealed class JsonSettingsStore : ISettingsStore
                         dirty = true;
                     }
 
-                    // Schema v6 migration: wake phrase "activate", direct execution, zero DWM aura lag, 12s continuous idle sleep
+                    // Schema v7 migration: crisp 720p HD vision (1280px, Q76) for pinpoint aiming + wake phrase "activate"
                     bool hasSchemaKey = json.Contains("\"SettingsSchemaVersion\"", StringComparison.Ordinal);
-                    if (!hasSchemaKey || loaded.SettingsSchemaVersion < 6)
+                    if (!hasSchemaKey || loaded.SettingsSchemaVersion < 7)
                     {
                         if (string.IsNullOrWhiteSpace(loaded.WakePhrase) ||
                             string.Equals(loaded.WakePhrase.Trim(), "Ninjutsu, activate.", StringComparison.OrdinalIgnoreCase))
@@ -111,12 +111,25 @@ public sealed class JsonSettingsStore : ISettingsStore
                             loaded.ShowScreenAura = false;
                         }
 
-                        if (loaded.IdleMicDisconnectSeconds > 15 || loaded.IdleMicDisconnectSeconds <= 0)
+                        if (!hasSchemaKey || loaded.SettingsSchemaVersion < 6)
                         {
-                            loaded.IdleMicDisconnectSeconds = 12;
+                            if (loaded.IdleMicDisconnectSeconds > 15 || loaded.IdleMicDisconnectSeconds <= 0)
+                            {
+                                loaded.IdleMicDisconnectSeconds = 12;
+                            }
                         }
 
-                        loaded.SettingsSchemaVersion = 6;
+                        if (loaded.CaptureMaxDimension < 1280)
+                        {
+                            loaded.CaptureMaxDimension = 1280;
+                        }
+
+                        if (loaded.JpegQuality < 76)
+                        {
+                            loaded.JpegQuality = 76;
+                        }
+
+                        loaded.SettingsSchemaVersion = 7;
                         dirty = true;
                     }
 

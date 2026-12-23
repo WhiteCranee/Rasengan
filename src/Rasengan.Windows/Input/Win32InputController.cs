@@ -143,9 +143,10 @@ public sealed class Win32InputController : IInputController
                                    Math.Abs(landed.Y - physicalY) <= 2;
                 }
 
-                // Initial synchronous pixel-exact hover settle so browsers (Firefox/Chrome/Electron/React) update hit-test target
+                // Initial synchronous pixel-exact hover settle (> 1 full 60Hz compositor frame!) so Firefox/Chrome/Electron/React
+                // always complete pointer-hover hit-testing before DOWN fires
                 PinToTargetAndAccumulateUserDrift();
-                await Task.Delay(6, ct).ConfigureAwait(false);
+                await Task.Delay(22, ct).ConfigureAwait(false);
 
                 for (int i = 0; i < count; i++)
                 {
@@ -153,18 +154,18 @@ public sealed class Win32InputController : IInputController
                     PinToTargetAndAccumulateUserDrift();
                     SendMouseBatch([MakeButtonInput(downFlag)]);
 
-                    await Task.Delay(14, ct).ConfigureAwait(false);
+                    await Task.Delay(25, ct).ConfigureAwait(false);
                     PinToTargetAndAccumulateUserDrift();
                     SendMouseBatch([MakeButtonInput(upFlag)]);
 
                     if (i + 1 < count)
                     {
-                        await Task.Delay(24, ct).ConfigureAwait(false);
+                        await Task.Delay(28, ct).ConfigureAwait(false);
                     }
                 }
 
-                // Commit window so target web/WPF control completes focus/click before restoring user's physical cursor
-                await Task.Delay(14, ct).ConfigureAwait(false);
+                // Commit window (> 1 full 60Hz frame) so target web/WPF control completes focus/click before restoring user's physical cursor
+                await Task.Delay(25, ct).ConfigureAwait(false);
 
                 if (hasUserPos)
                 {

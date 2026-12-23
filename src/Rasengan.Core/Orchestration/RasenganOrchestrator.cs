@@ -1421,7 +1421,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                         _hotSnapshot = null;
                     }
 
-                    await Task.Delay(didNavigationOrEnter ? 190 : 55, ct).ConfigureAwait(false);
+                    await Task.Delay(didNavigationOrEnter ? 240 : 65, ct).ConfigureAwait(false);
                     (frame, snapshot, stepUiMs, stepCapMs) = CaptureContextWithTiming(forceKeyframe: false, bypassUiCache: true);
                     stepUiReused = false;
                 }
@@ -1514,6 +1514,40 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
             action.X,
             action.Y);
 
+        bool isPointerClickOrType = action.Kind is ActionKind.Click or ActionKind.DoubleClick or ActionKind.RightClick or ActionKind.TypeText;
+
+        // Tier-2 Sniper Resolution: if no mark_id matched and Mistral supplied `target_text` (e.g. "Post", "Delete", "More"),
+        // search the ENTIRE live UIA tree (zero 80-mark cutoff!) and lock onto the exact 1-pixel UI center!
+        if (resolvedElement is null && isPointerClickOrType && !string.IsNullOrWhiteSpace(action.TargetText))
+        {
+            int? nearX = action.X.HasValue && action.Y.HasValue ? px : null;
+            int? nearY = action.X.HasValue && action.Y.HasValue ? py : null;
+            UiElementNode? textMatch = _uia.FindElementByText(_activeMonitor, action.TargetText!, nearX, nearY);
+            if (textMatch is not null)
+            {
+                px = Math.Clamp(textMatch.CenterX, _activeMonitor.Left, _activeMonitor.Left + Math.Max(0, _activeMonitor.Width - 1));
+                py = Math.Clamp(textMatch.CenterY, _activeMonitor.Top, _activeMonitor.Top + Math.Max(0, _activeMonitor.Height - 1));
+                resolvedElement = textMatch;
+            }
+        }
+
+        // Tier-3 Magnetic Snap: if Mistral clicked raw coordinates just outside a tiny icon/button (<=22px miss),
+        // snap dead-center onto that tiny clickable control automatically!
+        if (resolvedElement is null &&
+            action.Kind is ActionKind.Click or ActionKind.DoubleClick or ActionKind.RightClick &&
+            action.X.HasValue && action.Y.HasValue)
+        {
+            UiElementNode? snapped = _uia.FindNearestSmallControl(_activeMonitor, px, py, maxSnapRadiusPx: 22);
+            if (snapped is not null)
+            {
+                px = Math.Clamp(snapped.CenterX, _activeMonitor.Left, _activeMonitor.Left + Math.Max(0, _activeMonitor.Width - 1));
+                py = Math.Clamp(snapped.CenterY, _activeMonitor.Top, _activeMonitor.Top + Math.Max(0, _activeMonitor.Height - 1));
+                resolvedElement = snapped;
+            }
+        }
+
+        (int resolvedNormX, int resolvedNormY) = CoordinateMapper.PhysicalToNormalized(_activeMonitor, px, py);
+
         RiskAssessment risk = _riskClassifier.Assess(
             action,
             _settings.Mode,
@@ -1565,20 +1599,25 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
             case ActionKind.DoubleClick:
             case ActionKind.RightClick:
             {
-                if (!action.MarkId.HasValue && (!action.X.HasValue || !action.Y.HasValue))
+                bool hasExplicitTarget = resolvedElement is not null ||
+                                         action.MarkId.HasValue ||
+                                         (action.X.HasValue && action.Y.HasValue);
+                if (!hasExplicitTarget)
                 {
                     return (
                         new JsonObject
                         {
                             ["ok"] = false,
-                            ["reason"] = "Missing target mark_id or (x,y) coordinates. Provide mark_id or normalized x,y (0..1000)."
+                            ["reason"] = string.IsNullOrWhiteSpace(action.TargetText)
+                                ? "Missing target mark_id, target_text, or (x,y) coordinates in 0..1000 space."
+                                : $"Could not find visible UI element matching '{action.TargetText}'. Retry with a #mark_id or normalized (x,y) from the cyan 0..1000 ruler."
                         },
                         null,
                         null,
                         false);
                 }
 
-                SetPhase(AgentPhase.Acting, action.Reason ?? $"Clicking {resolvedElement?.Name ?? $"({px},{py})"}");
+                SetPhase(AgentPhase.Acting, action.Reason ?? $"Clicking {resolvedElement?.Name ?? $"({resolvedNormX},{resolvedNormY})"}");
                 if (_settings.ShowAgentCursor) _overlay.SetAgentCursor(px, py, true);
                 _overlay.TriggerClickRipple(px, py, "#00E5FF");
 
@@ -1586,8 +1625,21 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 int count = action.Kind == ActionKind.DoubleClick ? 2 : 1;
                 await _input.ClickAsync(px, py, btn, count, _settings.AnimateCursorGlide, ct).ConfigureAwait(false);
 
-                ActivityLogged?.Invoke($"{action.Kind}: {resolvedElement?.Name ?? $"{px},{py}"}");
-                return (new JsonObject { ["ok"] = true, ["x"] = px, ["y"] = py }, null, null, true);
+                ActivityLogged?.Invoke($"{action.Kind}: {resolvedElement?.Name ?? $"{px},{py} (norm {resolvedNormX},{resolvedNormY})"}");
+
+                // Return NORMALIZED 0..1000 coordinates (never raw 1920x1080 pixels!) so Mistral's coordinate space is never poisoned!
+                var clickRes = new JsonObject
+                {
+                    ["ok"] = true,
+                    ["x"] = resolvedNormX,
+                    ["y"] = resolvedNormY
+                };
+                if (resolvedElement is not null)
+                {
+                    clickRes["clicked_element"] = resolvedElement.Name;
+                }
+
+                return (clickRes, null, null, true);
             }
 
             case ActionKind.Move:
@@ -1604,20 +1656,19 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 SetPhase(AgentPhase.Acting, action.Reason ?? "Moving cursor");
                 if (_settings.ShowAgentCursor) _overlay.SetAgentCursor(px, py, true);
                 await _input.MoveMouseAsync(px, py, _settings.AnimateCursorGlide, ct).ConfigureAwait(false);
-                return (new JsonObject { ["ok"] = true, ["x"] = px, ["y"] = py }, null, null, true);
+                return (new JsonObject { ["ok"] = true, ["x"] = resolvedNormX, ["y"] = resolvedNormY }, null, null, true);
             }
 
             case ActionKind.Drag:
             {
-                (int ex, int ey) = CoordinateMapper.NormalizedToPhysical(
-                    _activeMonitor,
-                    action.EndX ?? action.X ?? 500,
-                    action.EndY ?? action.Y ?? 500);
+                int endNormX = action.EndX ?? action.X ?? 500;
+                int endNormY = action.EndY ?? action.Y ?? 500;
+                (int ex, int ey) = CoordinateMapper.NormalizedToPhysical(_activeMonitor, endNormX, endNormY);
                 SetPhase(AgentPhase.Acting, action.Reason ?? "Dragging");
                 if (_settings.ShowAgentCursor) _overlay.SetAgentCursor(px, py, true);
                 await _input.DragAsync(px, py, ex, ey, _settings.AnimateCursorGlide, ct).ConfigureAwait(false);
                 if (_settings.ShowAgentCursor) _overlay.SetAgentCursor(ex, ey, true);
-                return (new JsonObject { ["ok"] = true, ["from"] = $"{px},{py}", ["to"] = $"{ex},{ey}" }, null, null, true);
+                return (new JsonObject { ["ok"] = true, ["from"] = $"{resolvedNormX},{resolvedNormY}", ["to"] = $"{endNormX},{endNormY}" }, null, null, true);
             }
 
             case ActionKind.TypeText:
@@ -1628,13 +1679,13 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 }
 
                 SetPhase(AgentPhase.Acting, action.Reason ?? "Typing text");
-                if (action.MarkId.HasValue && resolvedElement is not null)
+                if ((action.MarkId.HasValue || !string.IsNullOrWhiteSpace(action.TargetText)) && resolvedElement is not null)
                 {
                     if (_settings.ShowAgentCursor) _overlay.SetAgentCursor(px, py, true);
                     _overlay.TriggerClickRipple(px, py, "#00E5FF");
                     await _input.ClickAsync(px, py, MouseButtonKind.Left, 1, _settings.AnimateCursorGlide, ct)
                         .ConfigureAwait(false);
-                    await Task.Delay(18, ct).ConfigureAwait(false);
+                    await Task.Delay(24, ct).ConfigureAwait(false);
                 }
 
                 await _input.TypeTextAsync(action.Text, ct).ConfigureAwait(false);
@@ -1984,13 +2035,13 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         bool bypassUiCache = false)
     {
         int maxDim = _settings.SubscriptionOnlyMode
-            ? Math.Min(_settings.CaptureMaxDimension, 1024)
+            ? Math.Min(_settings.CaptureMaxDimension, 1280)
             : _settings.CaptureMaxDimension;
 
         var uiSw = Stopwatch.StartNew();
         UiSnapshot snapshot = _uia.ScanForegroundWindow(
             _activeMonitor,
-            maxElements: 60,
+            maxElements: 80,
             bypassCache: bypassUiCache || forceKeyframe);
         uiSw.Stop();
 
@@ -2083,7 +2134,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         if (snapshot.Elements.Count > 0)
         {
             sb.AppendLine("Marks:");
-            int count = Math.Min(snapshot.Elements.Count, 60);
+            int count = Math.Min(snapshot.Elements.Count, 80);
             for (int i = 0; i < count; i++)
             {
                 UiElementNode el = snapshot.Elements[i];

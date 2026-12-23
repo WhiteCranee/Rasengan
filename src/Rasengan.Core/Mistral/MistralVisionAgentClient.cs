@@ -707,7 +707,8 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
                 BadgeNumber: ReadInt(root, "badge_number"),
                 AccentHex: ReadString(root, "accent_hex"),
                 Summary: ReadString(root, "summary"),
-                Reason: ReadString(root, "reason"));
+                Reason: ReadString(root, "reason"),
+                TargetText: ReadString(root, "target_text"));
         }
     }
 
@@ -757,6 +758,7 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
         if (action.AccentHex is not null) obj["accent_hex"] = action.AccentHex;
         if (action.Summary is not null) obj["summary"] = action.Summary;
         if (action.Reason is not null) obj["reason"] = action.Reason;
+        if (action.TargetText is not null) obj["target_text"] = action.TargetText;
         return obj.ToJsonString();
     }
 
