@@ -276,10 +276,10 @@ public sealed class RasenganSettings
     public AgentMode Mode { get; set; } = AgentMode.Act;
     public VoiceActivationMode ActivationMode { get; set; } = VoiceActivationMode.WakeWordOnly;
     public string WakePhrase { get; set; } = "activate";
-    public int SettingsSchemaVersion { get; set; } = 5;
+    public int SettingsSchemaVersion { get; set; } = 6;
     public bool SubscriptionOnlyMode { get; set; } = true;
     public long LocalMonthlyTokenCap { get; set; } = 0; // 0 = enforce server-side Mistral subscription cap (HTTP 402) only
-    public int IdleMicDisconnectSeconds { get; set; } = 90;
+    public int IdleMicDisconnectSeconds { get; set; } = 12;
     public bool HeadphonesFullDuplex { get; set; } = false;
     public bool VoiceOutputEnabled { get; set; } = true;
     public bool HandsFreeVoiceEnabled { get; set; } = false; // Continuous listening DISABLED by default

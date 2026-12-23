@@ -50,9 +50,9 @@ public sealed class JsonSettingsStore : ISettingsStore
                         dirty = true;
                     }
 
-                    if (loaded.IdleMicDisconnectSeconds == 45)
+                    if (loaded.IdleMicDisconnectSeconds >= 45)
                     {
-                        loaded.IdleMicDisconnectSeconds = 90;
+                        loaded.IdleMicDisconnectSeconds = 12;
                         dirty = true;
                     }
 
@@ -89,9 +89,9 @@ public sealed class JsonSettingsStore : ISettingsStore
                         dirty = true;
                     }
 
-                    // Schema v5 migration: wake phrase "activate", direct execution, zero full-screen DWM aura lag by default
+                    // Schema v6 migration: wake phrase "activate", direct execution, zero DWM aura lag, 12s continuous idle sleep
                     bool hasSchemaKey = json.Contains("\"SettingsSchemaVersion\"", StringComparison.Ordinal);
-                    if (!hasSchemaKey || loaded.SettingsSchemaVersion < 5)
+                    if (!hasSchemaKey || loaded.SettingsSchemaVersion < 6)
                     {
                         if (string.IsNullOrWhiteSpace(loaded.WakePhrase) ||
                             string.Equals(loaded.WakePhrase.Trim(), "Ninjutsu, activate.", StringComparison.OrdinalIgnoreCase))
@@ -106,8 +106,17 @@ public sealed class JsonSettingsStore : ISettingsStore
                             loaded.ShowAgentCursor = true;
                         }
 
-                        loaded.ShowScreenAura = false;
-                        loaded.SettingsSchemaVersion = 5;
+                        if (!hasSchemaKey || loaded.SettingsSchemaVersion < 5)
+                        {
+                            loaded.ShowScreenAura = false;
+                        }
+
+                        if (loaded.IdleMicDisconnectSeconds > 15 || loaded.IdleMicDisconnectSeconds <= 0)
+                        {
+                            loaded.IdleMicDisconnectSeconds = 12;
+                        }
+
+                        loaded.SettingsSchemaVersion = 6;
                         dirty = true;
                     }
 

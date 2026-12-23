@@ -1111,7 +1111,7 @@ public partial class CommandBarWindow : Window
         {
             VoiceActivationMode.WakeWordOnly => $"Zero recording/screenshots before \"{phrase}\" · Hold Ctrl+Alt+Space anytime",
             VoiceActivationMode.PushToTalkOnly => "Wake word OFF (zero standby mic) · Hold Ctrl+Alt+Space to speak",
-            _ => "Always listening hands-free · Auto-sleeps after quiet idle to save sub usage"
+            _ => "Always listening hands-free · Auto-sleeps after 12s quiet (0 usage) + instant voice wake"
         };
     }
 

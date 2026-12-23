@@ -738,10 +738,11 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
 
             BufferPreRollChunk(pcm16k.Span);
 
-            if (rmsLevel >= 0.045f)
+            // Require 4 consecutive voiced frames (~80ms >= 0.055 RMS) so keyboard clicks/desk taps never wake Voxtral
+            if (rmsLevel >= 0.055f)
             {
                 _consecutiveWakeFrames++;
-                if (_consecutiveWakeFrames >= 2)
+                if (_consecutiveWakeFrames >= 4)
                 {
                     _consecutiveWakeFrames = 0;
                     _ = WakeSttFromSleepAsync();
@@ -794,15 +795,13 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         double chunkSeconds = pcm16k.Length / 32000.0;
         RecordVoiceInputSeconds(chunkSeconds);
 
-        if (rmsLevel > 0.04f)
+        if (rmsLevel > 0.045f || inPlaybackWindow)
         {
             _lastVoiceActivityUtc = DateTimeOffset.UtcNow;
         }
         else if (_settings.ActivationMode == VoiceActivationMode.Continuous &&
-                 _settings.SubscriptionOnlyMode &&
                  _settings.IdleMicDisconnectSeconds > 0 &&
                  _phase == AgentPhase.Listening &&
-                 !inPlaybackWindow &&
                  (DateTimeOffset.UtcNow - _lastVoiceActivityUtc).TotalSeconds >= _settings.IdleMicDisconnectSeconds)
         {
             _ = EnterSttStandbySleepAsync();
@@ -818,7 +817,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         lock (_preRollLock)
         {
             _preRollBuffer.Enqueue(copy);
-            while (_preRollBuffer.Count > 10) // ~400ms pre-roll at 40ms/chunk
+            while (_preRollBuffer.Count > 24) // ~480ms pre-roll at 20ms/chunk so waking from 12s sleep never clips opening syllables
             {
                 _preRollBuffer.Dequeue();
             }

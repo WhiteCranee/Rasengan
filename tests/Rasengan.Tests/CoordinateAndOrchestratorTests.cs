@@ -249,6 +249,7 @@ public sealed class CoordinateAndOrchestratorTests
         Assert.False(defaults.RequireApprovalForRiskyActions);
         Assert.True(defaults.ShowAgentCursor);
         Assert.False(defaults.AnimateCursorGlide);
+        Assert.Equal(12, defaults.IdleMicDisconnectSeconds);
     }
 
     [Fact]
