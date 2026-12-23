@@ -1,0 +1,28 @@
+## .NET / Visual Studio
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.cache
+TestResults/
+publish/
+artifacts/
+
+## Secrets, credentials & local runtime state (NEVER commit!)
+.env
+.env.*
+*.dpapi
+*.secret
+*.key
+*.pem
+*.pfx
+*.p12
+*.snk
+*.log
+settings.json
+usage.json
+secrets.json
+credentials.json
+appsettings.Development.json
+appsettings.Local.json

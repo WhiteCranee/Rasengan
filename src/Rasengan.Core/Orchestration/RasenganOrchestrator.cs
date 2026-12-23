@@ -1,0 +1,2550 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json.Nodes;
+using System.Threading.Channels;
+using Rasengan.Core.Abstractions;
+using Rasengan.Core.Mistral;
+using Rasengan.Core.Models;
+using Rasengan.Core.Safety;
+
+namespace Rasengan.Core.Orchestration;
+
+public sealed class RasenganOrchestrator : IAsyncDisposable
+{
+    private readonly IScreenCapturer _screen;
+    private readonly IUiAutomationScanner _uia;
+    private readonly IInputController _input;
+    private readonly IOverlayPresenter _overlay;
+    private readonly IAudioEngine _audio;
+    private readonly IMistralVisionClient _visionClient;
+    private readonly IVoxtralSttClient _sttClient;
+    private readonly IVoxtralTtsClient _ttsClient;
+    private readonly ISecretStore _secretStore;
+    private readonly ISettingsStore _settingsStore;
+    private readonly IUsageStore? _usageStore;
+    private readonly IWakeWordDetector? _wakeWordDetector;
+    private readonly ActionRiskClassifier _riskClassifier;
+
+    private readonly object _stateLock = new();
+    private readonly List<MistralMessage> _history = new();
+
+    private RasenganSettings _settings;
+    private UsageSnapshot _usage;
+    private MonitorBounds _activeMonitor;
+    private AgentPhase _phase = AgentPhase.Idle;
+    private CancellationTokenSource? _activeTurnCts;
+    private CancellationTokenSource? _ttsCts;
+    private CancellationTokenSource? _activationTimeoutCts;
+    private TaskCompletionSource<bool>? _pendingApprovalTcs;
+    private ApprovalRequest? _pendingApproval;
+    private int _turnGeneration;
+    private volatile bool _voiceListening;
+    private volatile bool _isActivatedSession;
+    private volatile bool _isWakeWordArmed;
+    private volatile bool _isPushToTalkActive;
+    private volatile bool _pttHoldRequested;
+    private volatile bool _sttSleeping;
+    private int _wakingSttFlag;
+    private int _activatingFlag;
+    private readonly Queue<byte[]> _preRollBuffer = new();
+    private readonly object _preRollLock = new();
+    private readonly object _hotCacheLock = new();
+    private ScreenFrame? _hotFrame;
+    private UiSnapshot? _hotSnapshot;
+    private DateTimeOffset _hotCapturedAtUtc = DateTimeOffset.MinValue;
+    private ulong _lastSentFrameHash;
+    private ulong _lastSentUiFingerprint;
+    private int _hotRefreshInFlight;
+    private IVoxtralTtsStreamSession? _prewarmedTtsSession;
+    private string? _prewarmedTtsVoice;
+    private CancellationTokenSource? _prewarmedTtsCts;
+    private int _consecutiveWakeFrames;
+    private int _consecutiveBargeInFrames;
+    private float _lastPlaybackRms;
+    private DateTimeOffset _lastPlaybackAudioUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastVoiceActivityUtc = DateTimeOffset.UtcNow;
+    private DateTimeOffset _lastUsagePersistUtc = DateTimeOffset.MinValue;
+    private string _liveTranscript = string.Empty;
+    private string _assistantSpeech = string.Empty;
+
+    public event Action<AgentStatusUpdate>? StatusChanged;
+    public event Action<ApprovalRequest?>? ApprovalChanged;
+    public event Action<UsageSnapshot>? UsageChanged;
+    public event Action<string>? ActivityLogged;
+
+    public RasenganSettings CurrentSettings => _settings.Clone();
+    public UsageSnapshot CurrentUsage => _usage.Clone();
+    public AgentPhase CurrentPhase => _phase;
+    public bool IsVoiceListening => _voiceListening;
+    public bool IsWakeWordArmed => _isWakeWordArmed;
+    public bool IsActivatedSession => _isActivatedSession;
+    public bool IsPushToTalkActive => _isPushToTalkActive;
+    public ApprovalRequest? PendingApproval => _pendingApproval;
+
+    public RasenganOrchestrator(
+        IScreenCapturer screen,
+        IUiAutomationScanner uia,
+        IInputController input,
+        IOverlayPresenter overlay,
+        IAudioEngine audio,
+        IMistralVisionClient visionClient,
+        IVoxtralSttClient sttClient,
+        IVoxtralTtsClient ttsClient,
+        ISecretStore secretStore,
+        ISettingsStore settingsStore,
+        ActionRiskClassifier? riskClassifier = null,
+        IUsageStore? usageStore = null,
+        IWakeWordDetector? wakeWordDetector = null)
+    {
+        _screen = screen;
+        _uia = uia;
+        _input = input;
+        _overlay = overlay;
+        _audio = audio;
+        _visionClient = visionClient;
+        _sttClient = sttClient;
+        _ttsClient = ttsClient;
+        _secretStore = secretStore;
+        _settingsStore = settingsStore;
+        _usageStore = usageStore;
+        _wakeWordDetector = wakeWordDetector;
+        _riskClassifier = riskClassifier ?? new ActionRiskClassifier();
+
+        _settings = _settingsStore.Load();
+        _settings.SttModel = VoxtralRealtimeSttClient.NormalizeSttModelId(_settings.SttModel);
+        _usage = NormalizeUsageRollover(_usageStore?.Load() ?? new UsageSnapshot());
+
+        _activeMonitor = ResolveMonitor(_settings.MonitorIndex);
+        _overlay.SetActiveMonitor(_activeMonitor);
+        _overlay.SetCaptureExclusion(!_settings.VisibleInObs);
+        if (_settings.Mode == AgentMode.Act && _settings.ShowAgentCursor)
+        {
+            // Park Mistral's independent cursor visibly below the Rasengan orb so both cursors are ready from launch
+            _overlay.SetAgentCursor(
+                _activeMonitor.Left + (_activeMonitor.Width / 2),
+                _activeMonitor.Top + Math.Max(220, (int)(_activeMonitor.Height * 0.24)),
+                true);
+        }
+
+        _audio.MicrophoneAudioReady += OnMicrophoneAudioReady;
+        _audio.PlaybackLevelChanged += OnPlaybackLevelChanged;
+        _sttClient.SpeechStarted += OnSttSpeechStarted;
+        _sttClient.TranscriptDelta += OnSttTranscriptDelta;
+        _sttClient.TranscriptCompleted += OnSttTranscriptCompleted;
+        _sttClient.ErrorOccurred += OnSttError;
+        _sttClient.Disconnected += OnSttUnexpectedDisconnect;
+
+        if (_wakeWordDetector is not null)
+        {
+            _wakeWordDetector.WakeWordDetected += OnLocalWakeWordDetected;
+            _wakeWordDetector.StatusMessage += OnWakeWordStatusMessage;
+        }
+    }
+
+    /// <summary>
+    /// Starts Rasengan in the configured activation mode.
+    /// In default WakeWordOnly mode, continuous listening is disabled: zero audio/screenshots/network until "Ninjutsu, activate." or Push-to-Talk.
+    /// </summary>
+    public async Task InitializeVoiceModeAsync(CancellationToken ct = default)
+    {
+        if (_settings.ActivationMode == VoiceActivationMode.Continuous)
+        {
+            _isActivatedSession = true;
+            await StartVoiceListeningAsync(ct).ConfigureAwait(false);
+            return;
+        }
+
+        await ArmStandbyAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Enters strict pre-trigger standby: stops mic capture, disconnects all sockets, clears cached frames/audio,
+    /// and (in WakeWordOnly mode) starts ONLY the 100% local offline wake-word detector.
+    /// </summary>
+    public async Task ArmStandbyAsync(string? customStatus = null)
+    {
+        CancelActivationTimeout();
+        _isActivatedSession = false;
+        _isPushToTalkActive = false;
+        _pttHoldRequested = false;
+        _voiceListening = false;
+        _sttSleeping = false;
+        _liveTranscript = string.Empty;
+
+        _audio.StopMicrophone();
+        await _sttClient.DisconnectAsync().ConfigureAwait(false);
+        await DisposePrewarmedTtsAsync().ConfigureAwait(false);
+
+        // Zero retained screenshots or pre-trigger audio buffers before wake trigger
+        lock (_hotCacheLock)
+        {
+            _hotFrame = null;
+            _hotSnapshot = null;
+            _hotCapturedAtUtc = DateTimeOffset.MinValue;
+        }
+
+        lock (_preRollLock)
+        {
+            _preRollBuffer.Clear();
+        }
+
+        if (_settings.ActivationMode == VoiceActivationMode.WakeWordOnly && _wakeWordDetector is not null)
+        {
+            _wakeWordDetector.Start(_settings.WakePhrase);
+            _isWakeWordArmed = _wakeWordDetector.IsListening;
+        }
+        else
+        {
+            _wakeWordDetector?.Stop();
+            _isWakeWordArmed = false;
+        }
+
+        string headline = customStatus ?? (_isWakeWordArmed
+            ? $"Standby — say \"{_settings.WakePhrase}\" or hold Ctrl+Alt+Space"
+            : "Standby — hold Ctrl+Alt+Space (Push-to-Talk)");
+
+        SetPhase(AgentPhase.Idle, headline);
+    }
+
+    public async Task TriggerManualListenOnceAsync(CancellationToken ct = default)
+    {
+        await ActivateListeningSessionAsync(isPushToTalk: false, "Manual Push-to-Talk", ct).ConfigureAwait(false);
+    }
+
+    public async Task BeginPushToTalkAsync(CancellationToken ct = default)
+    {
+        if (_pttHoldRequested || _isPushToTalkActive)
+        {
+            return;
+        }
+
+        _pttHoldRequested = true;
+        await ActivateListeningSessionAsync(isPushToTalk: true, "Push-to-Talk (hold)", ct).ConfigureAwait(false);
+    }
+
+    public async Task EndPushToTalkAsync()
+    {
+        _pttHoldRequested = false;
+        if (!_isPushToTalkActive)
+        {
+            return;
+        }
+
+        _isPushToTalkActive = false;
+        int genBefore = Volatile.Read(ref _turnGeneration);
+
+        // Stop microphone immediately upon key release so zero audio is captured after release
+        _audio.StopMicrophone();
+        _voiceListening = false;
+
+        if (_sttClient.IsConnected)
+        {
+            PublishStatus(AgentPhase.Thinking, "Processing push-to-talk…");
+            await _sttClient.CommitAudioAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+
+        // Wait briefly for Voxtral to emit TranscriptCompleted for the committed audio
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(1100);
+        while (DateTime.UtcNow < deadline && Volatile.Read(ref _turnGeneration) == genBefore)
+        {
+            if (_phase is AgentPhase.Thinking or AgentPhase.Acting or AgentPhase.AwaitingApproval)
+            {
+                break;
+            }
+
+            await Task.Delay(40).ConfigureAwait(false);
+        }
+
+        if (_settings.ActivationMode != VoiceActivationMode.Continuous &&
+            Volatile.Read(ref _turnGeneration) == genBefore &&
+            _phase is AgentPhase.Listening or AgentPhase.Idle)
+        {
+            // No speech came through during PTT hold; return cleanly to standby
+            await ArmStandbyAsync("No speech heard — back in standby").ConfigureAwait(false);
+        }
+    }
+
+    private void OnLocalWakeWordDetected(string matchedText, float confidence)
+    {
+        if (_settings.ActivationMode != VoiceActivationMode.WakeWordOnly)
+        {
+            return;
+        }
+
+        ActivityLogged?.Invoke($"Local wake word detected: \"{matchedText}\" (conf={confidence:0.00}).");
+        _ = ActivateListeningSessionAsync(isPushToTalk: false, $"Wake phrase \"{matchedText}\"");
+    }
+
+    private void OnWakeWordStatusMessage(string message)
+    {
+        ActivityLogged?.Invoke(message);
+    }
+
+    private async Task ActivateListeningSessionAsync(
+        bool isPushToTalk,
+        string triggerSource,
+        CancellationToken ct = default)
+    {
+        if (Interlocked.CompareExchange(ref _activatingFlag, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            string? apiKey = _secretStore.LoadApiKey();
+            if (string.IsNullOrWhiteSpace(apiKey))
+            {
+                PublishError("Add your Mistral API key in Settings before activating voice.", isQuota: false);
+                return;
+            }
+
+            if (IsLocalMonthlyCapExceeded(out string capMsg))
+            {
+                PublishError(capMsg, isQuota: true);
+                return;
+            }
+
+            // Stop local offline wake-word detector first so mic device transitions cleanly
+            _wakeWordDetector?.Stop();
+            _isWakeWordArmed = false;
+            _isActivatedSession = true;
+            _isPushToTalkActive = isPushToTalk;
+
+            // Show clear immediate visual LISTENING indicator while socket handshake starts
+            SetPhase(
+                AgentPhase.Listening,
+                isPushToTalk ? "PUSH-TO-TALK — Activating…" : "LISTENING — Activating…");
+
+            string sttModel = VoxtralRealtimeSttClient.NormalizeSttModelId(_settings.SttModel);
+            await _sttClient.ConnectAsync(apiKey, sttModel, _settings.TargetStreamingDelayMs, ct)
+                .ConfigureAwait(false);
+
+            // If user already released Push-to-Talk before connection finished, disarm cleanly
+            if (isPushToTalk && !_pttHoldRequested)
+            {
+                await ArmStandbyAsync("Push-to-Talk released — back in standby").ConfigureAwait(false);
+                return;
+            }
+
+            _audio.StartMicrophone();
+            _voiceListening = true;
+            _sttSleeping = false;
+            _consecutiveWakeFrames = 0;
+            _consecutiveBargeInFrames = 0;
+            _lastVoiceActivityUtc = DateTimeOffset.UtcNow;
+            _liveTranscript = string.Empty;
+
+            // Emit live listening state with IsVoiceListening == true for visual indicator & orb flare
+            SetPhase(
+                AgentPhase.Listening,
+                isPushToTalk ? "PUSH-TO-TALK — Speak now, release to send" : "LISTENING — Speak your command");
+
+            ActivityLogged?.Invoke($"Activated ({triggerSource}) — listening live.");
+
+            // Auto-disarm back to local standby if the user stays silent for 12s after activation (non-PTT)
+            if (!isPushToTalk && _settings.ActivationMode != VoiceActivationMode.Continuous)
+            {
+                StartActivationIdleTimeout(TimeSpan.FromSeconds(12));
+            }
+        }
+        catch (Exception ex)
+        {
+            _voiceListening = false;
+            _isActivatedSession = false;
+            _isPushToTalkActive = false;
+            _audio.StopMicrophone();
+            bool isQuota = ex.Message.Contains("402", StringComparison.Ordinal) ||
+                           ex.Message.Contains("2303", StringComparison.Ordinal) ||
+                           ex.Message.Contains("2314", StringComparison.Ordinal);
+            PublishError($"Voice activation error: {ex.Message}", isQuota);
+            ActivityLogged?.Invoke($"Voice error: {ex.Message}");
+
+            if (!isQuota && _settings.ActivationMode == VoiceActivationMode.WakeWordOnly)
+            {
+                await ArmStandbyAsync().ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _activatingFlag, 0);
+        }
+    }
+
+    private void StartActivationIdleTimeout(TimeSpan timeout)
+    {
+        CancelActivationTimeout();
+        var cts = new CancellationTokenSource();
+        lock (_stateLock)
+        {
+            _activationTimeoutCts = cts;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(timeout, cts.Token).ConfigureAwait(false);
+                if (!cts.IsCancellationRequested &&
+                    _phase == AgentPhase.Listening &&
+                    !_isPushToTalkActive &&
+                    _settings.ActivationMode != VoiceActivationMode.Continuous)
+                {
+                    ActivityLogged?.Invoke("Activation timed out with no speech — returning to local standby.");
+                    await ArmStandbyAsync("Listening ended — back in wake-word standby").ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        });
+    }
+
+    private void CancelActivationTimeout()
+    {
+        lock (_stateLock)
+        {
+            _activationTimeoutCts?.Cancel();
+            _activationTimeoutCts?.Dispose();
+            _activationTimeoutCts = null;
+        }
+    }
+
+    private async Task PauseActivatedCaptureOnlyAsync()
+    {
+        CancelActivationTimeout();
+        _voiceListening = false;
+        _isPushToTalkActive = false;
+        _audio.StopMicrophone();
+        await _sttClient.DisconnectAsync().ConfigureAwait(false);
+    }
+
+    public IReadOnlyList<MonitorBounds> GetAvailableMonitors() => _screen.GetMonitors();
+
+    public Task<ConnectionCheckResult> VerifyConnectionAsync(string? overrideApiKey = null, CancellationToken ct = default)
+    {
+        string? key = !string.IsNullOrWhiteSpace(overrideApiKey)
+            ? overrideApiKey.Trim()
+            : _secretStore.LoadApiKey();
+
+        return _visionClient.VerifyConnectionAsync(key ?? string.Empty, _settings.VisionModel, ct);
+    }
+
+    public void UpdateSettings(RasenganSettings updated, string? newApiKey = null)
+    {
+        VoiceActivationMode previousMode = _settings.ActivationMode;
+        string previousPhrase = _settings.WakePhrase;
+
+        _settings = updated.Clone();
+        _settings.SttModel = VoxtralRealtimeSttClient.NormalizeSttModelId(_settings.SttModel);
+        _settings.HandsFreeVoiceEnabled = _settings.ActivationMode == VoiceActivationMode.Continuous;
+        _settingsStore.Save(_settings);
+
+        if (newApiKey is not null)
+        {
+            if (string.IsNullOrWhiteSpace(newApiKey))
+            {
+                _secretStore.ClearApiKey();
+            }
+            else
+            {
+                _secretStore.SaveApiKey(newApiKey.Trim());
+            }
+        }
+
+        _activeMonitor = ResolveMonitor(_settings.MonitorIndex);
+        _overlay.SetActiveMonitor(_activeMonitor);
+        _overlay.SetCaptureExclusion(!_settings.VisibleInObs);
+        if (_settings.Mode == AgentMode.Act && _settings.ShowAgentCursor)
+        {
+            // Park Mistral's independent cursor visibly below the Rasengan orb so both cursors are ready from launch
+            _overlay.SetAgentCursor(
+                _activeMonitor.Left + (_activeMonitor.Width / 2),
+                _activeMonitor.Top + Math.Max(220, (int)(_activeMonitor.Height * 0.24)),
+                true);
+        }
+        _overlay.SetAuraState(_phase, _settings.Mode, _settings.ShowScreenAura);
+
+        if (previousMode != _settings.ActivationMode ||
+            !string.Equals(previousPhrase, _settings.WakePhrase, StringComparison.OrdinalIgnoreCase))
+        {
+            _ = InitializeVoiceModeAsync();
+        }
+        else
+        {
+            PublishStatus(_phase, $"Saved — {_settings.Mode} mode ({_settings.VisionModel})");
+        }
+    }
+
+    public void ResetLocalUsageCounters()
+    {
+        lock (_stateLock)
+        {
+            _usage = new UsageSnapshot();
+            _usageStore?.Save(_usage);
+        }
+
+        UsageChanged?.Invoke(CurrentUsage);
+        ActivityLogged?.Invoke("Local subscription usage counters reset.");
+    }
+
+    public void SetMode(AgentMode mode)
+    {
+        if (_settings.Mode == mode)
+        {
+            return;
+        }
+
+        _settings.Mode = mode;
+        _settingsStore.Save(_settings);
+
+        if (mode == AgentMode.Guide)
+        {
+            _overlay.SetAgentCursor(0, 0, false);
+        }
+        else if (_settings.ShowAgentCursor)
+        {
+            _overlay.SetAgentCursor(
+                _activeMonitor.Left + (_activeMonitor.Width / 2),
+                _activeMonitor.Top + Math.Max(220, (int)(_activeMonitor.Height * 0.24)),
+                true);
+        }
+
+        _overlay.SetAuraState(_phase, _settings.Mode, _settings.ShowScreenAura);
+        PublishStatus(_phase, mode == AgentMode.Act ? "Act Mode — Live Desktop Control" : "Guide Mode — Visual Coaching Only");
+    }
+
+    public async Task ToggleVoiceListeningAsync(CancellationToken ct = default)
+    {
+        if (_voiceListening || _isActivatedSession)
+        {
+            if (_settings.ActivationMode == VoiceActivationMode.Continuous)
+            {
+                await StopVoiceListeningAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                await ArmStandbyAsync("Paused — back in standby").ConfigureAwait(false);
+            }
+        }
+        else if (_settings.ActivationMode == VoiceActivationMode.Continuous)
+        {
+            await StartVoiceListeningAsync(ct).ConfigureAwait(false);
+        }
+        else
+        {
+            await TriggerManualListenOnceAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    public async Task StartVoiceListeningAsync(CancellationToken ct = default)
+    {
+        if (_settings.ActivationMode != VoiceActivationMode.Continuous)
+        {
+            await TriggerManualListenOnceAsync(ct).ConfigureAwait(false);
+            return;
+        }
+
+        string? apiKey = _secretStore.LoadApiKey();
+        if (string.IsNullOrWhiteSpace(apiKey))
+        {
+            PublishError("Add your Mistral API key in Settings to start live voice.", isQuota: false);
+            return;
+        }
+
+        if (IsLocalMonthlyCapExceeded(out string capMsg))
+        {
+            PublishError(capMsg, isQuota: true);
+            return;
+        }
+
+        try
+        {
+            _wakeWordDetector?.Stop();
+            _isWakeWordArmed = false;
+            _isActivatedSession = true;
+
+            string sttModel = VoxtralRealtimeSttClient.NormalizeSttModelId(_settings.SttModel);
+            await _sttClient.ConnectAsync(apiKey, sttModel, _settings.TargetStreamingDelayMs, ct)
+                .ConfigureAwait(false);
+            _audio.StartMicrophone();
+            _voiceListening = true;
+            _sttSleeping = false;
+            _consecutiveWakeFrames = 0;
+            _consecutiveBargeInFrames = 0;
+            _lastVoiceActivityUtc = DateTimeOffset.UtcNow;
+            _liveTranscript = string.Empty;
+
+            if (_phase is AgentPhase.Idle or AgentPhase.PausedByUser or AgentPhase.Error)
+            {
+                SetPhase(AgentPhase.Listening, "Listening — continuous mode");
+            }
+            else
+            {
+                PublishStatus(_phase, "Listening — continuous mode");
+            }
+
+            ActivityLogged?.Invoke($"Connected Voxtral Realtime STT ({sttModel}).");
+
+            TriggerBackgroundPerceptionRefresh();
+            _ = PrewarmConnectionsAsync(apiKey);
+        }
+        catch (Exception ex)
+        {
+            _voiceListening = false;
+            _isActivatedSession = false;
+            _sttSleeping = false;
+            _audio.StopMicrophone();
+            bool isQuota = ex.Message.Contains("402", StringComparison.Ordinal) ||
+                           ex.Message.Contains("2303", StringComparison.Ordinal) ||
+                           ex.Message.Contains("2314", StringComparison.Ordinal);
+            PublishError($"Voice connection error: {ex.Message}", isQuota);
+            ActivityLogged?.Invoke($"Voice error: {ex.Message}");
+        }
+    }
+
+    public async Task StopVoiceListeningAsync(string? reason = null)
+    {
+        _voiceListening = false;
+        _sttSleeping = false;
+        _audio.StopMicrophone();
+        await _sttClient.DisconnectAsync().ConfigureAwait(false);
+
+        if (_phase == AgentPhase.Listening)
+        {
+            SetPhase(AgentPhase.Idle, reason ?? "Paused — click orb to talk");
+        }
+        else
+        {
+            PublishStatus(_phase, reason ?? "Muted");
+        }
+    }
+
+    public Task SubmitUserPromptAsync(string userPrompt)
+    {
+        string trimmed = userPrompt.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return Task.CompletedTask;
+        }
+
+        if (_pendingApproval is not null && TryParseApprovalReply(trimmed, out bool approved))
+        {
+            ResolveApproval(approved);
+            return Task.CompletedTask;
+        }
+
+        if (IsLocalMonthlyCapExceeded(out string capMsg))
+        {
+            PublishError(capMsg, isQuota: true);
+            return Task.CompletedTask;
+        }
+
+        int generation = BeginNewTurnCancellation();
+        CancellationToken turnCt = _activeTurnCts!.Token;
+
+        _ = Task.Run(() => RunAgentLoopAsync(trimmed, generation, turnCt));
+        return Task.CompletedTask;
+    }
+
+    public void ResolveApproval(bool approved)
+    {
+        TaskCompletionSource<bool>? tcs;
+        lock (_stateLock)
+        {
+            tcs = _pendingApprovalTcs;
+            _pendingApprovalTcs = null;
+            _pendingApproval = null;
+        }
+
+        ApprovalChanged?.Invoke(null);
+        tcs?.TrySetResult(approved);
+    }
+
+    public void NotifyUserPhysicalOverride(string reason = "Manual override")
+    {
+        if (_phase is AgentPhase.Idle or AgentPhase.PausedByUser or AgentPhase.Listening)
+        {
+            return;
+        }
+
+        CancelActiveTurnAndAudio();
+        _overlay.SetAgentCursor(0, 0, false);
+        SetPhase(AgentPhase.PausedByUser, $"Paused — {reason}");
+        ActivityLogged?.Invoke($"Instant override: {reason}");
+    }
+
+    public void EmergencyStop(string reason = "Stopped by user")
+    {
+        CancelActiveTurnAndAudio();
+        _overlay.SetAgentCursor(0, 0, false);
+        _overlay.ClearAnnotations();
+        ActivityLogged?.Invoke(reason);
+
+        if (_settings.ActivationMode != VoiceActivationMode.Continuous)
+        {
+            _ = ArmStandbyAsync(reason);
+        }
+        else
+        {
+            SetPhase(_voiceListening ? AgentPhase.Listening : AgentPhase.PausedByUser, reason);
+        }
+    }
+
+    public void ResetConversation()
+    {
+        CancelActiveTurnAndAudio();
+        lock (_stateLock)
+        {
+            _history.Clear();
+            _lastSentFrameHash = 0;
+            _lastSentUiFingerprint = 0;
+        }
+
+        _overlay.ClearAnnotations();
+        _overlay.SetAgentCursor(0, 0, false);
+        _assistantSpeech = string.Empty;
+        _liveTranscript = string.Empty;
+        SetPhase(_voiceListening ? AgentPhase.Listening : AgentPhase.Idle, "New session ready");
+    }
+
+    private void OnPlaybackLevelChanged(float rms)
+    {
+        _lastPlaybackRms = rms;
+        if (rms > 0.005f)
+        {
+            _lastPlaybackAudioUtc = DateTimeOffset.UtcNow;
+        }
+    }
+
+    private void OnMicrophoneAudioReady(ReadOnlyMemory<byte> pcm16k, float rmsLevel)
+    {
+        // Strict pre-trigger privacy gate: NEVER record, buffer, or transmit audio unless explicitly activated (or Continuous mode).
+        if (!_voiceListening || (!_isActivatedSession && _settings.ActivationMode != VoiceActivationMode.Continuous))
+        {
+            return;
+        }
+
+        // Standby sleep mode applies ONLY when Continuous mode is explicitly enabled by the user
+        if (_sttSleeping || !_sttClient.IsConnected)
+        {
+            if (_settings.ActivationMode != VoiceActivationMode.Continuous)
+            {
+                return;
+            }
+
+            BufferPreRollChunk(pcm16k.Span);
+
+            if (rmsLevel >= 0.045f)
+            {
+                _consecutiveWakeFrames++;
+                if (_consecutiveWakeFrames >= 2)
+                {
+                    _consecutiveWakeFrames = 0;
+                    _ = WakeSttFromSleepAsync();
+                }
+            }
+            else
+            {
+                _consecutiveWakeFrames = 0;
+            }
+
+            return;
+        }
+
+        // Duplex Echo Guard: prevent Mistral from hearing its own TTS speaker output while still allowing deliberate barge-in.
+        bool inPlaybackWindow = _audio.IsPlayingAudio ||
+                                (DateTimeOffset.UtcNow - _lastPlaybackAudioUtc).TotalMilliseconds < 320;
+
+        if (inPlaybackWindow && !_settings.HeadphonesFullDuplex)
+        {
+            float bargeThreshold = Math.Max(0.24f, _lastPlaybackRms * 1.45f);
+            if (rmsLevel >= bargeThreshold)
+            {
+                _consecutiveBargeInFrames++;
+                if (_consecutiveBargeInFrames >= 3)
+                {
+                    _consecutiveBargeInFrames = 0;
+                    InterruptSpeechOutputOnly();
+                }
+                else
+                {
+                    return;
+                }
+            }
+            else
+            {
+                _consecutiveBargeInFrames = 0;
+                return;
+            }
+        }
+        else
+        {
+            _consecutiveBargeInFrames = 0;
+            if (_audio.IsPlayingAudio && rmsLevel > 0.12f)
+            {
+                InterruptSpeechOutputOnly();
+            }
+        }
+
+        // Track active streamed STT seconds
+        double chunkSeconds = pcm16k.Length / 32000.0;
+        RecordVoiceInputSeconds(chunkSeconds);
+
+        if (rmsLevel > 0.04f)
+        {
+            _lastVoiceActivityUtc = DateTimeOffset.UtcNow;
+        }
+        else if (_settings.ActivationMode == VoiceActivationMode.Continuous &&
+                 _settings.SubscriptionOnlyMode &&
+                 _settings.IdleMicDisconnectSeconds > 0 &&
+                 _phase == AgentPhase.Listening &&
+                 !inPlaybackWindow &&
+                 (DateTimeOffset.UtcNow - _lastVoiceActivityUtc).TotalSeconds >= _settings.IdleMicDisconnectSeconds)
+        {
+            _ = EnterSttStandbySleepAsync();
+            return;
+        }
+
+        _ = _sttClient.SendAudioChunkAsync(pcm16k, CancellationToken.None);
+    }
+
+    private void BufferPreRollChunk(ReadOnlySpan<byte> pcmChunk)
+    {
+        byte[] copy = pcmChunk.ToArray();
+        lock (_preRollLock)
+        {
+            _preRollBuffer.Enqueue(copy);
+            while (_preRollBuffer.Count > 10) // ~400ms pre-roll at 40ms/chunk
+            {
+                _preRollBuffer.Dequeue();
+            }
+        }
+    }
+
+    private async Task EnterSttStandbySleepAsync()
+    {
+        if (_sttSleeping || !_voiceListening)
+        {
+            return;
+        }
+
+        _sttSleeping = true;
+        await _sttClient.DisconnectAsync().ConfigureAwait(false);
+        ActivityLogged?.Invoke("Voice standby (0 sub usage while quiet — just talk to wake).");
+        PublishStatus(AgentPhase.Listening, "Standby — just talk anytime");
+    }
+
+    private async Task WakeSttFromSleepAsync()
+    {
+        if (!_voiceListening || Interlocked.CompareExchange(ref _wakingSttFlag, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            if (IsLocalMonthlyCapExceeded(out string capMsg))
+            {
+                PublishError(capMsg, isQuota: true);
+                return;
+            }
+
+            string? apiKey = _secretStore.LoadApiKey();
+            if (string.IsNullOrWhiteSpace(apiKey))
+            {
+                return;
+            }
+
+            string sttModel = VoxtralRealtimeSttClient.NormalizeSttModelId(_settings.SttModel);
+            await _sttClient.ConnectAsync(apiKey, sttModel, _settings.TargetStreamingDelayMs, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            List<byte[]> preRoll;
+            lock (_preRollLock)
+            {
+                preRoll = new List<byte[]>(_preRollBuffer);
+                _preRollBuffer.Clear();
+            }
+
+            foreach (byte[] chunk in preRoll)
+            {
+                await _sttClient.SendAudioChunkAsync(chunk, CancellationToken.None).ConfigureAwait(false);
+            }
+
+            _lastVoiceActivityUtc = DateTimeOffset.UtcNow;
+            _sttSleeping = false;
+            PublishStatus(_phase, "Hearing you…");
+        }
+        catch (Exception ex)
+        {
+            ActivityLogged?.Invoke($"Voice wake error: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _wakingSttFlag, 0);
+        }
+    }
+
+    private void OnSttSpeechStarted()
+    {
+        CancelActivationTimeout();
+        _lastVoiceActivityUtc = DateTimeOffset.UtcNow;
+        // Only pre-capture screen AFTER explicit activation (never before wake trigger!)
+        if (_isActivatedSession)
+        {
+            TriggerBackgroundPerceptionRefresh();
+        }
+
+        if (_settings.HeadphonesFullDuplex || !_audio.IsPlayingAudio)
+        {
+            InterruptSpeechOutputOnly();
+        }
+        PublishStatus(_phase, "Hearing you…");
+    }
+
+    private void OnSttTranscriptDelta(string partialText)
+    {
+        CancelActivationTimeout();
+        _lastVoiceActivityUtc = DateTimeOffset.UtcNow;
+        _liveTranscript = partialText;
+        PublishStatus(_phase, partialText);
+    }
+
+    private void OnSttTranscriptCompleted(string finalText)
+    {
+        CancelActivationTimeout();
+        _lastVoiceActivityUtc = DateTimeOffset.UtcNow;
+
+        // Ignore punctuation-only / ambient click glitches so they never burn an API turn
+        if (string.IsNullOrWhiteSpace(finalText) || !finalText.Any(char.IsLetterOrDigit))
+        {
+            if (_settings.ActivationMode != VoiceActivationMode.Continuous)
+            {
+                _ = ArmStandbyAsync("Back in standby");
+            }
+
+            return;
+        }
+
+        _liveTranscript = finalText;
+        ActivityLogged?.Invoke($"You: {finalText}");
+
+        if (_pendingApproval is not null && TryParseApprovalReply(finalText, out bool approved))
+        {
+            ResolveApproval(approved);
+            return;
+        }
+
+        string lower = finalText.Trim().ToLowerInvariant().TrimEnd('.', '!', '?');
+        if (lower is "stop" or "cancel" or "abort" or "arrête" or "arrete" or "stoppe" or "pause" or "sleep" or "standby")
+        {
+            EmergencyStop("Stopped by voice");
+            return;
+        }
+
+        // In WakeWordOnly / PushToTalkOnly mode, immediately close mic capture once the command utterance finishes!
+        if (_settings.ActivationMode != VoiceActivationMode.Continuous)
+        {
+            _ = PauseActivatedCaptureOnlyAsync();
+        }
+
+        if (lower is "guide mode" or "switch to guide mode" or "mode guide")
+        {
+            SetMode(AgentMode.Guide);
+            if (_settings.ActivationMode != VoiceActivationMode.Continuous) _ = ArmStandbyAsync("Guide mode — back in standby");
+            return;
+        }
+
+        if (lower is "act mode" or "switch to act mode" or "mode act" or "control mode")
+        {
+            SetMode(AgentMode.Act);
+            if (_settings.ActivationMode != VoiceActivationMode.Continuous) _ = ArmStandbyAsync("Act mode — back in standby");
+            return;
+        }
+
+        if (lower is "clear screen" or "clear overlays" or "clear annotations")
+        {
+            _overlay.ClearAnnotations();
+            if (_settings.ActivationMode != VoiceActivationMode.Continuous) _ = ArmStandbyAsync("Cleared — back in standby");
+            else PublishStatus(_phase, "Cleared");
+            return;
+        }
+
+        // Ultra-fast <5ms local OS reflex fast-path (zero cloud round-trip!)
+        if (_settings.Mode == AgentMode.Act && TryExecuteLocalFastPath(lower))
+        {
+            return;
+        }
+
+        _ = SubmitUserPromptAsync(finalText);
+    }
+
+    private bool TryExecuteLocalFastPath(string normalizedCommand)
+    {
+        switch (normalizedCommand)
+        {
+            case "scroll down":
+            case "scroll down please":
+                _ = ExecuteReflexAsync("Scrolling down", () => _input.ScrollAsync(_activeMonitor.Left + _activeMonitor.Width / 2, _activeMonitor.Top + _activeMonitor.Height / 2, 0, -6, CancellationToken.None));
+                return true;
+
+            case "scroll up":
+            case "scroll up please":
+                _ = ExecuteReflexAsync("Scrolling up", () => _input.ScrollAsync(_activeMonitor.Left + _activeMonitor.Width / 2, _activeMonitor.Top + _activeMonitor.Height / 2, 0, 6, CancellationToken.None));
+                return true;
+
+            case "go back":
+            case "navigate back":
+                _ = ExecuteReflexAsync("Back", () => _input.PressHotkeyAsync(["Alt", "Left"], CancellationToken.None));
+                return true;
+
+            case "go forward":
+                _ = ExecuteReflexAsync("Forward", () => _input.PressHotkeyAsync(["Alt", "Right"], CancellationToken.None));
+                return true;
+
+            case "new tab":
+            case "open new tab":
+                _ = ExecuteReflexAsync("New tab", () => _input.PressHotkeyAsync(["Ctrl", "T"], CancellationToken.None));
+                return true;
+
+            case "close tab":
+            case "close this tab":
+                _ = ExecuteReflexAsync("Closed tab", () => _input.PressHotkeyAsync(["Ctrl", "W"], CancellationToken.None));
+                return true;
+
+            case "reopen tab":
+                _ = ExecuteReflexAsync("Reopened tab", () => _input.PressHotkeyAsync(["Ctrl", "Shift", "T"], CancellationToken.None));
+                return true;
+
+            case "refresh":
+            case "reload":
+            case "reload page":
+                _ = ExecuteReflexAsync("Refreshing", () => _input.PressHotkeyAsync(["F5"], CancellationToken.None));
+                return true;
+
+            case "copy":
+            case "copy that":
+                _ = ExecuteReflexAsync("Copied", () => _input.PressHotkeyAsync(["Ctrl", "C"], CancellationToken.None));
+                return true;
+
+            case "paste":
+            case "paste it":
+                _ = ExecuteReflexAsync("Pasted", () => _input.PressHotkeyAsync(["Ctrl", "V"], CancellationToken.None));
+                return true;
+
+            case "undo":
+            case "undo that":
+                _ = ExecuteReflexAsync("Undone", () => _input.PressHotkeyAsync(["Ctrl", "Z"], CancellationToken.None));
+                return true;
+
+            case "select all":
+                _ = ExecuteReflexAsync("Selected all", () => _input.PressHotkeyAsync(["Ctrl", "A"], CancellationToken.None));
+                return true;
+
+            case "press enter":
+                _ = ExecuteReflexAsync("Enter", () => _input.PressHotkeyAsync(["Enter"], CancellationToken.None));
+                return true;
+
+            case "switch window":
+            case "alt tab":
+                _ = ExecuteReflexAsync("Switching window", () => _input.PressHotkeyAsync(["Alt", "Tab"], CancellationToken.None));
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
+    private async Task ExecuteReflexAsync(string label, Func<Task> action)
+    {
+        try
+        {
+            PublishStatus(AgentPhase.Acting, label);
+            await action().ConfigureAwait(false);
+            ActivityLogged?.Invoke($"Fast-path (<5ms): {label}");
+            if (_settings.ActivationMode == VoiceActivationMode.Continuous)
+            {
+                TriggerBackgroundPerceptionRefresh();
+                SetPhase(_voiceListening ? AgentPhase.Listening : AgentPhase.Idle, label);
+            }
+            else
+            {
+                await ArmStandbyAsync(label).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            ActivityLogged?.Invoke($"Fast-path error: {ex.Message}");
+        }
+    }
+
+    private void OnSttError(string error)
+    {
+        ActivityLogged?.Invoke($"STT: {error}");
+        bool isQuota = error.Contains("402", StringComparison.Ordinal) ||
+                       error.Contains("2303", StringComparison.Ordinal) ||
+                       error.Contains("2314", StringComparison.Ordinal) ||
+                       error.Contains("budget", StringComparison.OrdinalIgnoreCase);
+        if (isQuota)
+        {
+            _ = StopVoiceListeningAsync("Stopped — Mistral subscription allowance reached");
+            PublishError($"Mistral subscription limit reached during voice stream: {error}", isQuota: true);
+        }
+    }
+
+    private void OnSttUnexpectedDisconnect()
+    {
+        if (!_voiceListening || _sttSleeping)
+        {
+            return;
+        }
+
+        if (_settings.ActivationMode != VoiceActivationMode.Continuous)
+        {
+            ActivityLogged?.Invoke("Voice session ended — returning to standby.");
+            _ = ArmStandbyAsync("Voice disconnected — back in standby");
+            return;
+        }
+
+        ActivityLogged?.Invoke("Voice socket dropped — reconnecting cleanly in background…");
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(700).ConfigureAwait(false);
+            if (_voiceListening && !_sttSleeping && !_sttClient.IsConnected)
+            {
+                await WakeSttFromSleepAsync().ConfigureAwait(false);
+            }
+        });
+    }
+
+    private async Task RunAgentLoopAsync(string userPrompt, int generation, CancellationToken ct)
+    {
+        string? apiKey = _secretStore.LoadApiKey();
+        if (string.IsNullOrWhiteSpace(apiKey))
+        {
+            PublishError("Missing Mistral API key — open Settings to add it.", isQuota: false);
+            return;
+        }
+
+        try
+        {
+            _activeMonitor = ResolveMonitor(_settings.MonitorIndex);
+            _overlay.SetActiveMonitor(_activeMonitor);
+            SetPhase(AgentPhase.Thinking, "Observing your screen…");
+
+            EnsureSystemMessage(_settings.Mode, _activeMonitor);
+
+            // Reuse <0ms hot-cached frame/UI if fresh (<900ms); skip resending identical image/UI bytes!
+            (ScreenFrame? frame, UiSnapshot snapshot, long uiMs, long capMs, bool uiReused) = GetHotOrFreshContext();
+
+            byte[]? initialImage = SelectImageToSend(frame, zoomedCropJpeg: null, out bool initialImgSent);
+            bool initialUiUnchanged = IsUiUnchanged(snapshot, out ulong initialUiFp);
+            string observationPrompt = BuildObservationText(userPrompt, snapshot, isInitialUserMessage: true, uiUnchanged: initialUiUnchanged, screenUnchanged: !initialImgSent && frame is not null, screenUnavailable: frame is null);
+            _lastSentUiFingerprint = initialUiFp;
+
+            lock (_stateLock)
+            {
+                ClosePendingToolCallsLocked();
+                _history.Add(new MistralMessage(
+                    Role: "user",
+                    Text: observationPrompt,
+                    ImageJpeg: initialImage,
+                    ImageCaption: $"Screen ({snapshot.ActiveWindowTitle})"));
+                PruneHistoryLocked();
+            }
+
+            int maxSteps = _settings.SubscriptionOnlyMode
+                ? Math.Clamp(_settings.MaxStepsPerTurn, 1, 14)
+                : Math.Clamp(_settings.MaxStepsPerTurn, 1, 40);
+
+            string reasoningEffort = _settings.SubscriptionOnlyMode ? "low" : _settings.ReasoningEffort;
+            long stepUiMs = uiMs;
+            long stepCapMs = capMs;
+            bool stepUiReused = uiReused;
+            bool stepImgSent = initialImgSent;
+            string? lastActionSig = null;
+            int repeatedActionCount = 0;
+
+            for (int step = 0; step < maxSteps; step++)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                if (IsLocalMonthlyCapExceeded(out string capMsg))
+                {
+                    PublishError(capMsg, isQuota: true);
+                    return;
+                }
+
+                SetPhase(AgentPhase.Thinking, step == 0 ? "Thinking…" : $"Step {step + 1}…");
+
+                List<MistralMessage> snapshotHistory;
+                lock (_stateLock)
+                {
+                    snapshotHistory = new List<MistralMessage>(_history);
+                }
+
+                _assistantSpeech = string.Empty;
+                Channel<string>? ttsChannel = null;
+                CancellationTokenSource? stepTtsCts = null;
+
+                if (_settings.VoiceOutputEnabled)
+                {
+                    stepTtsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    lock (_stateLock)
+                    {
+                        _ttsCts?.Cancel();
+                        _ttsCts?.Dispose();
+                        _ttsCts = stepTtsCts;
+                    }
+
+                    ttsChannel = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
+                    _ = RunOrderedTtsPumpAsync(apiKey, ttsChannel.Reader, stepTtsCts.Token);
+                }
+
+                var streamedSpeechBuffer = new StringBuilder();
+
+                MistralTurnResult turn;
+                try
+                {
+                    turn = await _visionClient.StreamTurnAsync(
+                        apiKey,
+                        _settings.VisionModel,
+                        _settings.Mode,
+                        snapshotHistory,
+                        onTextDelta: delta =>
+                        {
+                            streamedSpeechBuffer.Append(delta);
+                            _assistantSpeech = streamedSpeechBuffer.ToString();
+                            PublishStatus(_phase, _assistantSpeech);
+                            ttsChannel?.Writer.TryWrite(delta);
+                        },
+                        ct,
+                        reasoningEffort).ConfigureAwait(false);
+                }
+                catch (MistralApiException apiEx) when (apiEx.IsRecoverableHistoryError)
+                {
+                    ActivityLogged?.Invoke($"Auto-healed session history ({apiEx.ErrorCode ?? "history"}) — retrying step cleanly.");
+                    List<MistralMessage> healedHistory;
+                    lock (_stateLock)
+                    {
+                        _lastSentFrameHash = 0;
+                        _lastSentUiFingerprint = 0;
+                        MistralMessage sys = _history[0];
+                        MistralMessage latestUser = new("user", BuildObservationText(userPrompt, snapshot, true, uiUnchanged: false, screenUnchanged: false), frame?.JpegBytes);
+                        _history.Clear();
+                        _history.Add(sys);
+                        _history.Add(latestUser);
+                        healedHistory = new List<MistralMessage>(_history);
+                    }
+
+                    streamedSpeechBuffer.Clear();
+                    turn = await _visionClient.StreamTurnAsync(
+                        apiKey,
+                        _settings.VisionModel,
+                        _settings.Mode,
+                        healedHistory,
+                        onTextDelta: delta =>
+                        {
+                            streamedSpeechBuffer.Append(delta);
+                            _assistantSpeech = streamedSpeechBuffer.ToString();
+                            PublishStatus(_phase, _assistantSpeech);
+                            ttsChannel?.Writer.TryWrite(delta);
+                        },
+                        ct,
+                        reasoningEffort).ConfigureAwait(false);
+                }
+
+                ttsChannel?.Writer.TryComplete();
+
+                if (turn.Usage is not null)
+                {
+                    RecordTokenUsage(turn.Usage);
+                }
+
+                lock (_stateLock)
+                {
+                    _history.Add(new MistralMessage(
+                        Role: "assistant",
+                        Text: turn.AssistantText,
+                        ToolCalls: turn.ToolCalls.Count > 0 ? turn.ToolCalls : null));
+                }
+
+                if (!string.IsNullOrWhiteSpace(turn.AssistantText))
+                {
+                    ActivityLogged?.Invoke($"Rasengan: {turn.AssistantText}");
+                }
+
+                if (turn.ToolCalls.Count == 0)
+                {
+                    LogStepPerformance(step, stepUiMs, stepUiReused, stepCapMs, stepImgSent, execMs: 0, turn);
+                    break;
+                }
+
+                var execSw = Stopwatch.StartNew();
+                bool completed = false;
+                byte[]? zoomedCropJpeg = null;
+                string? zoomedCaption = null;
+                bool didMutatingAction = false;
+                bool didNavigationOrEnter = false;
+                bool anyActionFailed = false;
+
+                foreach (AgentAction action in turn.ToolCalls)
+                {
+                    ct.ThrowIfCancellationRequested();
+
+                    if (action.Kind == ActionKind.Done)
+                    {
+                        // Honor batched `done` immediately when all actions succeeded (saves a full extra LLM round trip!).
+                        // Defer `done` ONLY if an action in this batch failed/was blocked/denied so Rasengan can recover cleanly.
+                        if (anyActionFailed)
+                        {
+                            AppendToolResult(action, new JsonObject
+                            {
+                                ["ok"] = false,
+                                ["deferred"] = true,
+                                ["reason"] = "An earlier action in this batch failed or was blocked. Inspect the updated screen before finishing."
+                            });
+                            continue;
+                        }
+
+                        string summary = action.Summary ?? turn.AssistantText;
+                        if (!string.IsNullOrWhiteSpace(summary) &&
+                            string.IsNullOrWhiteSpace(turn.AssistantText) &&
+                            _settings.VoiceOutputEnabled)
+                        {
+                            _assistantSpeech = summary;
+                            SpeakStandalone(apiKey, summary, ct);
+                        }
+
+                        AppendToolResult(action, new JsonObject { ["ok"] = true, ["status"] = "completed" });
+                        ActivityLogged?.Invoke($"Done: {summary}");
+                        completed = true;
+                        break;
+                    }
+
+                    string actionSig = $"{action.Kind}:{action.MarkId}:{action.X}:{action.Y}:{action.Text}:{string.Join(',', action.Keys ?? Array.Empty<string>())}";
+                    if (string.Equals(actionSig, lastActionSig, StringComparison.Ordinal) &&
+                        !stepImgSent &&
+                        action.Kind is ActionKind.Click or ActionKind.DoubleClick or ActionKind.RightClick or ActionKind.Move)
+                    {
+                        repeatedActionCount++;
+                        if (repeatedActionCount >= 2)
+                        {
+                            AppendToolResult(action, new JsonObject
+                            {
+                                ["ok"] = false,
+                                ["reason"] = "Repeated the exact same click with no screen change. Try a different target, keyboard shortcut, or zoom_region."
+                            });
+                            anyActionFailed = true;
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        lastActionSig = actionSig;
+                        repeatedActionCount = 0;
+                    }
+
+                    (JsonObject toolResult, byte[]? cropBytes, string? cropCaption, bool mutated) =
+                        await ExecuteSingleActionAsync(action, snapshot, ct).ConfigureAwait(false);
+
+                    AppendToolResult(action, toolResult);
+
+                    if (toolResult["ok"]?.GetValue<bool>() == false)
+                    {
+                        anyActionFailed = true;
+                    }
+
+                    if (cropBytes is not null)
+                    {
+                        zoomedCropJpeg = cropBytes;
+                        zoomedCaption = cropCaption;
+                    }
+
+                    if (mutated)
+                    {
+                        didMutatingAction = true;
+                        if (action.Kind is ActionKind.Click or ActionKind.DoubleClick or ActionKind.FocusWindow ||
+                            (action.Kind == ActionKind.PressHotkey &&
+                             action.Keys is not null &&
+                             action.Keys.Any(static k => k.Equals("Enter", StringComparison.OrdinalIgnoreCase) || k.Equals("Return", StringComparison.OrdinalIgnoreCase))))
+                        {
+                            didNavigationOrEnter = true;
+                        }
+                    }
+                }
+
+                execSw.Stop();
+                LogStepPerformance(step, stepUiMs, stepUiReused, stepCapMs, stepImgSent, execSw.ElapsedMilliseconds, turn);
+
+                if (completed)
+                {
+                    // Refresh background cache asynchronously ONLY in Continuous mode (never capture post-turn screenshots in WakeWordOnly standby)
+                    if (didMutatingAction && _settings.ActivationMode == VoiceActivationMode.Continuous)
+                    {
+                        TriggerBackgroundPerceptionRefresh();
+                    }
+
+                    break;
+                }
+
+                // Only recapture screen & UI when a desktop mutation occurred or a zoom crop wasn't already produced!
+                if (zoomedCropJpeg is not null)
+                {
+                    stepUiMs = 0;
+                    stepCapMs = 0;
+                    stepUiReused = true;
+                    stepImgSent = true;
+
+                    lock (_stateLock)
+                    {
+                        _history.Add(new MistralMessage(
+                            Role: "user",
+                            Text: zoomedCaption ?? "Zoomed region crop.",
+                            ImageJpeg: zoomedCropJpeg,
+                            ImageCaption: "Zoom crop"));
+                        PruneHistoryLocked();
+                    }
+
+                    continue;
+                }
+
+                if (didMutatingAction)
+                {
+                    await Task.Delay(didNavigationOrEnter ? 190 : 55, ct).ConfigureAwait(false);
+                    (frame, snapshot, stepUiMs, stepCapMs) = CaptureContextWithTiming(forceKeyframe: false);
+                    stepUiReused = false;
+                }
+                else
+                {
+                    stepUiMs = 0;
+                    stepCapMs = 0;
+                    stepUiReused = true;
+                }
+
+                byte[]? nextImage = SelectImageToSend(frame, zoomedCropJpeg: null, out stepImgSent);
+                bool nextUiUnchanged = IsUiUnchanged(snapshot, out ulong nextUiFp);
+                _lastSentUiFingerprint = nextUiFp;
+                string nextCaption = BuildObservationText(null, snapshot, isInitialUserMessage: false, uiUnchanged: nextUiUnchanged, screenUnchanged: !stepImgSent && frame is not null, screenUnavailable: frame is null);
+
+                lock (_stateLock)
+                {
+                    _history.Add(new MistralMessage(
+                        Role: "user",
+                        Text: nextCaption,
+                        ImageJpeg: nextImage,
+                        ImageCaption: $"Step {step + 1} ({snapshot.ActiveWindowTitle})"));
+                    PruneHistoryLocked();
+                }
+            }
+
+            if (generation == Volatile.Read(ref _turnGeneration))
+            {
+                string finalHeadline = string.IsNullOrWhiteSpace(_assistantSpeech) ? "Done" : _assistantSpeech;
+                if (_settings.ActivationMode != VoiceActivationMode.Continuous)
+                {
+                    await ArmStandbyAsync(finalHeadline).ConfigureAwait(false);
+                }
+                else
+                {
+                    SetPhase(_voiceListening ? AgentPhase.Listening : AgentPhase.Idle, finalHeadline);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (MistralBillingException billingEx)
+        {
+            if (generation == Volatile.Read(ref _turnGeneration))
+            {
+                if (_voiceListening)
+                {
+                    await StopVoiceListeningAsync("Stopped — Subscription allowance reached").ConfigureAwait(false);
+                }
+
+                PublishError(billingEx.UserFriendlyMessage, isQuota: true);
+                ActivityLogged?.Invoke($"Billing Guard ({billingEx.ErrorCode ?? "402"}): {billingEx.UserFriendlyMessage}");
+            }
+        }
+        catch (Exception ex)
+        {
+            if (generation == Volatile.Read(ref _turnGeneration))
+            {
+                if (_settings.ActivationMode != VoiceActivationMode.Continuous)
+                {
+                    _isActivatedSession = false;
+                    _isPushToTalkActive = false;
+                    _voiceListening = false;
+                    _audio.StopMicrophone();
+                    await _sttClient.DisconnectAsync().ConfigureAwait(false);
+                    if (_settings.ActivationMode == VoiceActivationMode.WakeWordOnly && _wakeWordDetector is not null)
+                    {
+                        _wakeWordDetector.Start(_settings.WakePhrase);
+                        _isWakeWordArmed = _wakeWordDetector.IsListening;
+                    }
+                }
+
+                PublishError($"Error: {ex.Message}", isQuota: false);
+                ActivityLogged?.Invoke($"Error: {ex.Message}");
+            }
+        }
+    }
+
+    private async Task<(JsonObject Result, byte[]? CropJpeg, string? CropCaption, bool Mutated)> ExecuteSingleActionAsync(
+        AgentAction action,
+        UiSnapshot snapshot,
+        CancellationToken ct)
+    {
+        (int px, int py, UiElementNode? resolvedElement) = CoordinateMapper.ResolveTarget(
+            _activeMonitor,
+            snapshot,
+            action.MarkId,
+            action.X,
+            action.Y);
+
+        RiskAssessment risk = _riskClassifier.Assess(
+            action,
+            _settings.Mode,
+            snapshot,
+            resolvedElement,
+            _settings.RequireApprovalForRiskyActions);
+
+        if (risk.Level == RiskLevel.Blocked)
+        {
+            if (action.Kind is ActionKind.Click or ActionKind.DoubleClick or ActionKind.RightClick)
+            {
+                DrawFallbackHighlight(px, py, resolvedElement, action.Reason ?? "Click here");
+            }
+
+            return (
+                new JsonObject
+                {
+                    ["ok"] = false,
+                    ["blocked"] = true,
+                    ["reason"] = risk.Reason
+                },
+                null,
+                null,
+                false);
+        }
+
+        if (risk.Level == RiskLevel.NeedsApproval)
+        {
+            bool approved = await RequestApprovalAsync(action, risk, resolvedElement, ct).ConfigureAwait(false);
+            if (!approved)
+            {
+                ActivityLogged?.Invoke($"User denied action: {action.Kind} ({risk.Reason})");
+                return (
+                    new JsonObject
+                    {
+                        ["ok"] = false,
+                        ["denied_by_user"] = true,
+                        ["reason"] = "User rejected this risky action. Ask how they would like to proceed."
+                    },
+                    null,
+                    null,
+                    false);
+            }
+        }
+
+        switch (action.Kind)
+        {
+            case ActionKind.Click:
+            case ActionKind.DoubleClick:
+            case ActionKind.RightClick:
+            {
+                if (!action.MarkId.HasValue && (!action.X.HasValue || !action.Y.HasValue))
+                {
+                    return (
+                        new JsonObject
+                        {
+                            ["ok"] = false,
+                            ["reason"] = "Missing target mark_id or (x,y) coordinates. Provide mark_id or normalized x,y (0..1000)."
+                        },
+                        null,
+                        null,
+                        false);
+                }
+
+                SetPhase(AgentPhase.Acting, action.Reason ?? $"Clicking {resolvedElement?.Name ?? $"({px},{py})"}");
+                if (_settings.ShowAgentCursor) _overlay.SetAgentCursor(px, py, true);
+                _overlay.TriggerClickRipple(px, py, "#00E5FF");
+
+                MouseButtonKind btn = action.Kind == ActionKind.RightClick ? MouseButtonKind.Right : MouseButtonKind.Left;
+                int count = action.Kind == ActionKind.DoubleClick ? 2 : 1;
+                await _input.ClickAsync(px, py, btn, count, _settings.AnimateCursorGlide, ct).ConfigureAwait(false);
+
+                ActivityLogged?.Invoke($"{action.Kind}: {resolvedElement?.Name ?? $"{px},{py}"}");
+                return (new JsonObject { ["ok"] = true, ["x"] = px, ["y"] = py }, null, null, true);
+            }
+
+            case ActionKind.Move:
+            {
+                if (!action.MarkId.HasValue && (!action.X.HasValue || !action.Y.HasValue))
+                {
+                    return (
+                        new JsonObject { ["ok"] = false, ["reason"] = "Missing target mark_id or (x,y) coordinates." },
+                        null,
+                        null,
+                        false);
+                }
+
+                SetPhase(AgentPhase.Acting, action.Reason ?? "Moving cursor");
+                if (_settings.ShowAgentCursor) _overlay.SetAgentCursor(px, py, true);
+                await _input.MoveMouseAsync(px, py, _settings.AnimateCursorGlide, ct).ConfigureAwait(false);
+                return (new JsonObject { ["ok"] = true, ["x"] = px, ["y"] = py }, null, null, true);
+            }
+
+            case ActionKind.Drag:
+            {
+                (int ex, int ey) = CoordinateMapper.NormalizedToPhysical(
+                    _activeMonitor,
+                    action.EndX ?? action.X ?? 500,
+                    action.EndY ?? action.Y ?? 500);
+                SetPhase(AgentPhase.Acting, action.Reason ?? "Dragging");
+                if (_settings.ShowAgentCursor) _overlay.SetAgentCursor(px, py, true);
+                await _input.DragAsync(px, py, ex, ey, _settings.AnimateCursorGlide, ct).ConfigureAwait(false);
+                if (_settings.ShowAgentCursor) _overlay.SetAgentCursor(ex, ey, true);
+                return (new JsonObject { ["ok"] = true, ["from"] = $"{px},{py}", ["to"] = $"{ex},{ey}" }, null, null, true);
+            }
+
+            case ActionKind.TypeText:
+            {
+                if (string.IsNullOrEmpty(action.Text))
+                {
+                    return (new JsonObject { ["ok"] = false, ["reason"] = "Empty text parameter." }, null, null, false);
+                }
+
+                SetPhase(AgentPhase.Acting, action.Reason ?? "Typing text");
+                if (action.MarkId.HasValue && resolvedElement is not null)
+                {
+                    if (_settings.ShowAgentCursor) _overlay.SetAgentCursor(px, py, true);
+                    _overlay.TriggerClickRipple(px, py, "#00E5FF");
+                    await _input.ClickAsync(px, py, MouseButtonKind.Left, 1, _settings.AnimateCursorGlide, ct)
+                        .ConfigureAwait(false);
+                    await Task.Delay(18, ct).ConfigureAwait(false);
+                }
+
+                await _input.TypeTextAsync(action.Text, ct).ConfigureAwait(false);
+                ActivityLogged?.Invoke($"Typed {action.Text.Length} chars.");
+                return (new JsonObject { ["ok"] = true }, null, null, true);
+            }
+
+            case ActionKind.PressHotkey:
+            {
+                IReadOnlyList<string> keys = action.Keys ?? Array.Empty<string>();
+                if (keys.Count == 0)
+                {
+                    return (new JsonObject { ["ok"] = false, ["reason"] = "No hotkey keys specified." }, null, null, false);
+                }
+
+                string label = string.Join('+', keys);
+                SetPhase(AgentPhase.Acting, action.Reason ?? $"Pressing {label}");
+                await _input.PressHotkeyAsync(keys, ct).ConfigureAwait(false);
+                ActivityLogged?.Invoke($"Hotkey: {label}");
+                return (new JsonObject { ["ok"] = true, ["keys"] = label }, null, null, true);
+            }
+
+            case ActionKind.Scroll:
+            {
+                SetPhase(AgentPhase.Acting, action.Reason ?? "Scrolling");
+                if (_settings.ShowAgentCursor) _overlay.SetAgentCursor(px, py, true);
+                await _input.ScrollAsync(px, py, action.ScrollDeltaX ?? 0, action.ScrollDeltaY ?? -4, ct)
+                    .ConfigureAwait(false);
+                return (new JsonObject { ["ok"] = true }, null, null, true);
+            }
+
+            case ActionKind.FocusWindow:
+            {
+                string query = action.WindowQuery ?? string.Empty;
+                SetPhase(AgentPhase.Acting, $"Focusing {query}");
+                bool focused = _input.FocusWindow(query);
+                ActivityLogged?.Invoke(focused ? $"Focused window '{query}'." : $"Window '{query}' not found.");
+                return (new JsonObject { ["ok"] = focused, ["window_query"] = query }, null, null, focused);
+            }
+
+            case ActionKind.ZoomRegion:
+            {
+                int nx = action.X ?? 250;
+                int ny = action.Y ?? 250;
+                int nw = Math.Clamp(action.Width ?? 300, 40, 800);
+                int nh = Math.Clamp(action.Height ?? 300, 40, 800);
+                byte[]? crop = _screen.CaptureCroppedRegion(
+                    _activeMonitor.Index,
+                    nx,
+                    ny,
+                    nw,
+                    nh,
+                    Math.Min(92, _settings.JpegQuality + 12));
+
+                return (
+                    new JsonObject { ["ok"] = crop is not null, ["region"] = $"{nx},{ny} {nw}x{nh}" },
+                    crop,
+                    $"High-resolution zoom of region ({nx},{ny}) size ({nw}x{nh}) in normalized 0..1000 space.",
+                    false);
+            }
+
+            case ActionKind.Annotate:
+            {
+                OverlayAnnotation annotation = BuildOverlayAnnotation(action, resolvedElement);
+                _overlay.AddOrUpdateAnnotation(annotation);
+                ActivityLogged?.Invoke($"Overlay {annotation.Kind}: {annotation.Label ?? "Highlight"}");
+                return (new JsonObject { ["ok"] = true, ["annotation_id"] = annotation.Id }, null, null, false);
+            }
+
+            case ActionKind.ClearAnnotations:
+            {
+                _overlay.ClearAnnotations();
+                return (new JsonObject { ["ok"] = true }, null, null, false);
+            }
+
+            case ActionKind.Wait:
+            {
+                int ms = Math.Clamp(action.DurationMs ?? 500, 100, 4000);
+                SetPhase(AgentPhase.Thinking, action.Reason ?? $"Waiting {ms} ms…");
+                await Task.Delay(ms, ct).ConfigureAwait(false);
+                return (new JsonObject { ["ok"] = true, ["waited_ms"] = ms }, null, null, false);
+            }
+
+            default:
+                return (new JsonObject { ["ok"] = false, ["error"] = "Unsupported action" }, null, null, false);
+        }
+    }
+
+    private OverlayAnnotation BuildOverlayAnnotation(AgentAction action, UiElementNode? element)
+    {
+        AnnotationKind kind = action.AnnotationKind ?? AnnotationKind.Box;
+        int x, y, w, h;
+
+        if (element is not null)
+        {
+            x = element.Left - 4;
+            y = element.Top - 4;
+            w = Math.Max(24, element.Width + 8);
+            h = Math.Max(24, element.Height + 8);
+        }
+        else
+        {
+            (x, y, w, h) = CoordinateMapper.NormalizedBoxToPhysical(
+                _activeMonitor,
+                action.X ?? 450,
+                action.Y ?? 450,
+                action.Width ?? 120,
+                action.Height ?? 60);
+        }
+
+        int? targetX = null;
+        int? targetY = null;
+        if (action.EndX.HasValue && action.EndY.HasValue)
+        {
+            (int tx, int ty) = CoordinateMapper.NormalizedToPhysical(_activeMonitor, action.EndX.Value, action.EndY.Value);
+            targetX = tx;
+            targetY = ty;
+        }
+        else if (kind == AnnotationKind.Arrow && element is not null)
+        {
+            targetX = element.CenterX;
+            targetY = element.CenterY;
+            x = Math.Max(_activeMonitor.Left + 40, element.CenterX - 110);
+            y = Math.Max(_activeMonitor.Top + 40, element.CenterY - 90);
+        }
+
+        return new OverlayAnnotation(
+            Id: action.ToolCallId,
+            Kind: kind,
+            X: x,
+            Y: y,
+            Width: w,
+            Height: h,
+            TargetX: targetX,
+            TargetY: targetY,
+            Label: action.Label ?? action.Reason,
+            BadgeNumber: action.BadgeNumber,
+            AccentHex: string.IsNullOrWhiteSpace(action.AccentHex) ? "#FF7000" : action.AccentHex!,
+            ExpiresAtUtc: DateTimeOffset.UtcNow.AddSeconds(25));
+    }
+
+    private void DrawFallbackHighlight(int px, int py, UiElementNode? element, string label)
+    {
+        var ann = element is not null
+            ? new OverlayAnnotation(
+                $"guide_{Guid.NewGuid():N}",
+                AnnotationKind.Box,
+                element.Left - 4,
+                element.Top - 4,
+                Math.Max(28, element.Width + 8),
+                Math.Max(28, element.Height + 8),
+                Label: label,
+                AccentHex: "#FF7000",
+                ExpiresAtUtc: DateTimeOffset.UtcNow.AddSeconds(20))
+            : new OverlayAnnotation(
+                $"guide_{Guid.NewGuid():N}",
+                AnnotationKind.Arrow,
+                Math.Max(_activeMonitor.Left + 30, px - 90),
+                Math.Max(_activeMonitor.Top + 30, py - 80),
+                40,
+                40,
+                TargetX: px,
+                TargetY: py,
+                Label: label,
+                AccentHex: "#FF7000",
+                ExpiresAtUtc: DateTimeOffset.UtcNow.AddSeconds(20));
+
+        _overlay.AddOrUpdateAnnotation(ann);
+    }
+
+    private async Task<bool> RequestApprovalAsync(
+        AgentAction action,
+        RiskAssessment risk,
+        UiElementNode? resolvedElement,
+        CancellationToken ct)
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        string targetDesc = resolvedElement?.Name
+                            ?? action.Text
+                            ?? (action.Keys is { Count: > 0 } ? string.Join('+', action.Keys) : action.Reason)
+                            ?? action.Kind.ToString();
+
+        var req = new ApprovalRequest(
+            RequestId: Guid.NewGuid().ToString("N")[..8],
+            Action: action,
+            Risk: risk,
+            TargetDescription: targetDesc,
+            CreatedAtUtc: DateTimeOffset.UtcNow);
+
+        lock (_stateLock)
+        {
+            _pendingApproval = req;
+            _pendingApprovalTcs = tcs;
+        }
+
+        SetPhase(AgentPhase.AwaitingApproval, $"Approval required: {risk.Reason}");
+        ApprovalChanged?.Invoke(req);
+
+        string? apiKey = _secretStore.LoadApiKey();
+        if (_settings.VoiceOutputEnabled && !string.IsNullOrWhiteSpace(apiKey))
+        {
+            SpeakStandalone(apiKey, $"Should I proceed? {risk.Reason}", ct);
+        }
+
+        // Temporarily open mic capture for voice Yes/No confirmation if paused in wake-word mode
+        bool openedApprovalMic = false;
+        if (!_voiceListening && !string.IsNullOrWhiteSpace(apiKey))
+        {
+            try
+            {
+                string sttModel = VoxtralRealtimeSttClient.NormalizeSttModelId(_settings.SttModel);
+                await _sttClient.ConnectAsync(apiKey, sttModel, _settings.TargetStreamingDelayMs, ct).ConfigureAwait(false);
+                _audio.StartMicrophone();
+                _voiceListening = true;
+                openedApprovalMic = true;
+            }
+            catch
+            {
+            }
+        }
+
+        using CancellationTokenRegistration reg = ct.Register(() => tcs.TrySetCanceled(ct));
+        try
+        {
+            return await tcs.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            if (openedApprovalMic && _settings.ActivationMode != VoiceActivationMode.Continuous)
+            {
+                await PauseActivatedCaptureOnlyAsync().ConfigureAwait(false);
+            }
+
+            lock (_stateLock)
+            {
+                if (_pendingApproval?.RequestId == req.RequestId)
+                {
+                    _pendingApproval = null;
+                    _pendingApprovalTcs = null;
+                }
+            }
+
+            ApprovalChanged?.Invoke(null);
+        }
+    }
+
+    private byte[]? SelectImageToSend(ScreenFrame? frame, byte[]? zoomedCropJpeg, out bool sentImage)
+    {
+        if (zoomedCropJpeg is { Length: > 0 })
+        {
+            sentImage = true;
+            return zoomedCropJpeg;
+        }
+
+        if (frame is null || frame.JpegBytes.Length == 0)
+        {
+            sentImage = false;
+            return null;
+        }
+
+        // Skip redundant full-screen image uploads when perceptual hash matches the last frame already sent!
+        if (frame.ContentHash != 0 && frame.ContentHash == _lastSentFrameHash)
+        {
+            sentImage = false;
+            return null;
+        }
+
+        _lastSentFrameHash = frame.ContentHash;
+        sentImage = true;
+        return frame.JpegBytes;
+    }
+
+    private bool IsUiUnchanged(UiSnapshot snapshot, out ulong fingerprint)
+    {
+        fingerprint = snapshot.ComputeFingerprint();
+        return fingerprint != 0 && fingerprint == _lastSentUiFingerprint;
+    }
+
+    private void LogStepPerformance(
+        int step,
+        long uiMs,
+        bool uiReused,
+        long capMs,
+        bool imgSent,
+        long execMs,
+        MistralTurnResult turn)
+    {
+        TurnTimingMetrics? tm = turn.Timing;
+        string netPart = tm is not null
+            ? $"payload={tm.PayloadBytes / 1024.0:0.1}KB img={tm.ImageBytes / 1024.0:0.1}KB uploadHdr={tm.UploadAndHeadersMs}ms ttft={tm.TtftMs}ms firstVis={tm.FirstVisibleMs}ms stream={tm.TotalStreamMs}ms"
+            : "net=n/a";
+        string tokPart = turn.Usage is not null
+            ? $"tok={turn.Usage.TotalTokens}(in={turn.Usage.PromptTokens},cached={turn.Usage.CachedTokens},out={turn.Usage.CompletionTokens})"
+            : "tok=n/a";
+
+        ActivityLogged?.Invoke(
+            $"[PERF] step={step} model={_settings.VisionModel} ui={uiMs}ms(reuse={uiReused}) cap={capMs}ms(imgSent={imgSent}) {netPart} exec={execMs}ms {tokPart}");
+    }
+
+    private (ScreenFrame? Frame, UiSnapshot Snapshot, long UiMs, long CapMs, bool UiReused) GetHotOrFreshContext()
+    {
+        lock (_hotCacheLock)
+        {
+            if (_hotFrame is not null &&
+                _hotSnapshot is not null &&
+                (DateTimeOffset.UtcNow - _hotCapturedAtUtc).TotalMilliseconds <= 900)
+            {
+                return (_hotFrame, _hotSnapshot, 0, 0, true);
+            }
+        }
+
+        (ScreenFrame? f, UiSnapshot s, long uMs, long cMs) = CaptureContextWithTiming(forceKeyframe: false);
+        return (f, s, uMs, cMs, false);
+    }
+
+    private void TriggerBackgroundPerceptionRefresh()
+    {
+        // Strict pre-trigger privacy gate: NEVER capture or cache screenshots before explicit activation!
+        if (!_isActivatedSession && _settings.ActivationMode != VoiceActivationMode.Continuous)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _hotRefreshInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                _ = CaptureContextWithTiming(forceKeyframe: false);
+            }
+            catch
+            {
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _hotRefreshInFlight, 0);
+            }
+        });
+    }
+
+    private (ScreenFrame? Frame, UiSnapshot Snapshot, long UiMs, long CapMs) CaptureContextWithTiming(bool forceKeyframe)
+    {
+        int maxDim = _settings.SubscriptionOnlyMode
+            ? Math.Min(_settings.CaptureMaxDimension, 1024)
+            : _settings.CaptureMaxDimension;
+
+        var uiSw = Stopwatch.StartNew();
+        UiSnapshot snapshot = _uia.ScanForegroundWindow(_activeMonitor, maxElements: 32);
+        uiSw.Stop();
+
+        var capSw = Stopwatch.StartNew();
+        ScreenFrame? frame = _screen.CaptureFrame(
+            _activeMonitor.Index,
+            maxDim,
+            _settings.JpegQuality,
+            forceKeyframe,
+            visualMarks: snapshot);
+        capSw.Stop();
+
+        lock (_hotCacheLock)
+        {
+            _hotFrame = frame;
+            _hotSnapshot = snapshot;
+            _hotCapturedAtUtc = DateTimeOffset.UtcNow;
+        }
+
+        return (frame, snapshot, uiSw.ElapsedMilliseconds, capSw.ElapsedMilliseconds);
+    }
+
+    private static string BuildObservationText(
+        string? userPrompt,
+        UiSnapshot snapshot,
+        bool isInitialUserMessage,
+        bool uiUnchanged,
+        bool screenUnchanged,
+        bool screenUnavailable = false)
+    {
+        var sb = new StringBuilder(512);
+        if (!string.IsNullOrWhiteSpace(userPrompt))
+        {
+            sb.Append("User: ").AppendLine(userPrompt);
+        }
+        else if (!isInitialUserMessage)
+        {
+            sb.AppendLine(screenUnchanged ? "Post-action (screen unchanged)." : "Post-action frame.");
+        }
+
+        if (screenUnavailable)
+        {
+            sb.AppendLine("[Screen capture temporarily unavailable — do not guess blind coordinates]");
+        }
+        else if (screenUnchanged && isInitialUserMessage)
+        {
+            sb.AppendLine("[Screen unchanged since last frame]");
+        }
+
+        if (uiUnchanged)
+        {
+            sb.Append("Win: \"").Append(snapshot.ActiveWindowTitle).AppendLine("\" (UI unchanged; same #marks)");
+            return sb.ToString();
+        }
+
+        sb.Append("Win: \"").Append(snapshot.ActiveWindowTitle).Append("\" (").Append(snapshot.ActiveProcessName).AppendLine(")");
+        if (snapshot.Elements.Count > 0)
+        {
+            sb.AppendLine("Marks:");
+            int count = Math.Min(snapshot.Elements.Count, 32);
+            for (int i = 0; i < count; i++)
+            {
+                UiElementNode el = snapshot.Elements[i];
+                string safeName = el.Name.Replace('\n', ' ').Replace('\r', ' ');
+                if (safeName.Length > 36) safeName = string.Concat(safeName.AsSpan(0, 35), "…");
+                sb.Append('#').Append(el.MarkId).Append(' ')
+                  .Append(el.ControlType).Append(" \"").Append(safeName).Append('"');
+                if (el.IsPassword) sb.Append(" [PWD]");
+                sb.Append(' ').Append(el.NormalizedX).Append(',').Append(el.NormalizedY).AppendLine();
+            }
+        }
+        else
+        {
+            sb.AppendLine("Marks: none (use cyan 0..1000 grid).");
+        }
+
+        return sb.ToString();
+    }
+
+    private void EnsureSystemMessage(AgentMode mode, MonitorBounds monitor)
+    {
+        string prompt = MistralToolSchemas.BuildSystemPrompt(mode, monitor);
+        lock (_stateLock)
+        {
+            if (_history.Count == 0)
+            {
+                _history.Add(new MistralMessage("system", prompt));
+            }
+            else
+            {
+                _history[0] = new MistralMessage("system", prompt);
+            }
+        }
+    }
+
+    private void AppendToolResult(AgentAction action, JsonObject result)
+    {
+        lock (_stateLock)
+        {
+            _history.Add(new MistralMessage(
+                Role: "tool",
+                Text: result.ToJsonString(),
+                ToolCallId: action.ToolCallId,
+                ToolName: MistralVisionAgentClient.ToolNameForKind(action.Kind)));
+        }
+    }
+
+    private void ClosePendingToolCallsLocked()
+    {
+        if (_history.Count == 0)
+        {
+            return;
+        }
+
+        List<MistralMessage> balanced = MistralVisionAgentClient.EnsureBalancedToolHistory(_history);
+        if (balanced.Count != _history.Count)
+        {
+            _history.Clear();
+            _history.AddRange(balanced);
+        }
+    }
+
+    private void PruneHistoryLocked()
+    {
+        const int maxMessages = 32;
+        if (_history.Count <= maxMessages)
+        {
+            return;
+        }
+
+        int cutIndex = _history.Count - (maxMessages - 1);
+        while (cutIndex < _history.Count - 4 && _history[cutIndex].Role != "user")
+        {
+            cutIndex++;
+        }
+
+        if (cutIndex > 1 && cutIndex < _history.Count)
+        {
+            _history.RemoveRange(1, cutIndex - 1);
+        }
+    }
+
+    private async Task PrewarmConnectionsAsync(string apiKey)
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            _ = _visionClient.VerifyConnectionAsync(apiKey, _settings.VisionModel, cts.Token);
+            if (_settings.VoiceOutputEnabled)
+            {
+                await PrewarmNextTtsSessionAsync(apiKey).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private async Task PrewarmNextTtsSessionAsync(string apiKey)
+    {
+        if (!_settings.VoiceOutputEnabled || string.IsNullOrWhiteSpace(apiKey))
+        {
+            return;
+        }
+
+        try
+        {
+            var cts = new CancellationTokenSource();
+            IVoxtralTtsStreamSession session = await _ttsClient.OpenStreamSessionAsync(
+                apiKey,
+                _settings.TtsModel,
+                _settings.VoiceId,
+                pcm => _audio.EnqueuePlaybackPcm24k(pcm.Span),
+                cts.Token).ConfigureAwait(false);
+
+            IVoxtralTtsStreamSession? previous = null;
+            CancellationTokenSource? prevCts = null;
+            lock (_stateLock)
+            {
+                previous = _prewarmedTtsSession;
+                prevCts = _prewarmedTtsCts;
+                _prewarmedTtsSession = session;
+                _prewarmedTtsVoice = _settings.VoiceId;
+                _prewarmedTtsCts = cts;
+            }
+
+            if (previous is not null)
+            {
+                await previous.DisposeAsync().ConfigureAwait(false);
+            }
+
+            prevCts?.Dispose();
+        }
+        catch
+        {
+        }
+    }
+
+    private IVoxtralTtsStreamSession? TakePrewarmedTtsSession(string voiceId)
+    {
+        lock (_stateLock)
+        {
+            if (_prewarmedTtsSession is not null &&
+                string.Equals(_prewarmedTtsVoice, voiceId, StringComparison.OrdinalIgnoreCase))
+            {
+                IVoxtralTtsStreamSession session = _prewarmedTtsSession;
+                _prewarmedTtsSession = null;
+                _prewarmedTtsVoice = null;
+                _prewarmedTtsCts = null;
+                return session;
+            }
+        }
+
+        return null;
+    }
+
+    private async Task RunOrderedTtsPumpAsync(
+        string apiKey,
+        ChannelReader<string> reader,
+        CancellationToken ct)
+    {
+        IVoxtralTtsStreamSession? session = null;
+        try
+        {
+            await foreach (string delta in reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                if (string.IsNullOrEmpty(delta))
+                {
+                    continue;
+                }
+
+                RecordVoiceOutputChars(delta.Length);
+
+                if (session is null)
+                {
+                    session = TakePrewarmedTtsSession(_settings.VoiceId)
+                              ?? await _ttsClient.OpenStreamSessionAsync(
+                                  apiKey,
+                                  _settings.TtsModel,
+                                  _settings.VoiceId,
+                                  pcm => _audio.EnqueuePlaybackPcm24k(pcm.Span),
+                                  ct).ConfigureAwait(false);
+                }
+
+                await session.AppendTextAsync(delta, ct).ConfigureAwait(false);
+            }
+
+            if (session is not null)
+            {
+                await session.FlushAsync(ct).ConfigureAwait(false);
+                await session.CompleteAsync(ct).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+        }
+        finally
+        {
+            if (session is not null)
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+            }
+
+            if (!ct.IsCancellationRequested && _voiceListening && _settings.ActivationMode == VoiceActivationMode.Continuous)
+            {
+                _ = PrewarmNextTtsSessionAsync(apiKey);
+            }
+        }
+    }
+
+    private void SpeakStandalone(string apiKey, string text, CancellationToken ct)
+    {
+        RecordVoiceOutputChars(text.Length);
+
+        CancellationTokenSource ttsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        lock (_stateLock)
+        {
+            _ttsCts?.Cancel();
+            _ttsCts?.Dispose();
+            _ttsCts = ttsCts;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _ttsClient.SpeakAsync(
+                    apiKey,
+                    _settings.TtsModel,
+                    _settings.VoiceId,
+                    text,
+                    pcm => _audio.EnqueuePlaybackPcm24k(pcm.Span),
+                    ttsCts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        });
+    }
+
+    private bool IsLocalMonthlyCapExceeded(out string message)
+    {
+        if (!_settings.SubscriptionOnlyMode || _settings.LocalMonthlyTokenCap <= 0)
+        {
+            message = string.Empty;
+            return false;
+        }
+
+        UsageSnapshot snap;
+        lock (_stateLock)
+        {
+            _usage = NormalizeUsageRollover(_usage);
+            snap = _usage.Clone();
+        }
+
+        if (snap.MonthlyTotalTokens >= _settings.LocalMonthlyTokenCap)
+        {
+            message = $"Local Subscription-Only cap reached ({snap.MonthlyTotalTokens:N0} / {_settings.LocalMonthlyTokenCap:N0} tokens this month). Adjust cap in Settings if needed.";
+            return true;
+        }
+
+        message = string.Empty;
+        return false;
+    }
+
+    private void RecordTokenUsage(TokenUsage usage)
+    {
+        UsageSnapshot snapshot;
+        lock (_stateLock)
+        {
+            _usage = NormalizeUsageRollover(_usage);
+            _usage.MonthlyPromptTokens += usage.PromptTokens;
+            _usage.MonthlyCompletionTokens += usage.CompletionTokens;
+            _usage.MonthlyTotalTokens += usage.TotalTokens;
+            _usage.DailyTotalTokens += usage.TotalTokens;
+            _usage.MonthlyApiCalls++;
+            _usage.LastUpdatedUtc = DateTimeOffset.UtcNow;
+            _usageStore?.Save(_usage);
+            snapshot = _usage.Clone();
+        }
+
+        UsageChanged?.Invoke(snapshot);
+    }
+
+    private void RecordVoiceInputSeconds(double seconds)
+    {
+        UsageSnapshot? snapshot = null;
+        lock (_stateLock)
+        {
+            _usage = NormalizeUsageRollover(_usage);
+            _usage.MonthlyVoiceInputSeconds += seconds;
+            _usage.LastUpdatedUtc = DateTimeOffset.UtcNow;
+
+            if ((DateTimeOffset.UtcNow - _lastUsagePersistUtc).TotalSeconds >= 5)
+            {
+                _lastUsagePersistUtc = DateTimeOffset.UtcNow;
+                _usageStore?.Save(_usage);
+                snapshot = _usage.Clone();
+            }
+        }
+
+        if (snapshot is not null)
+        {
+            UsageChanged?.Invoke(snapshot);
+        }
+    }
+
+    private void RecordVoiceOutputChars(int chars)
+    {
+        UsageSnapshot snapshot;
+        lock (_stateLock)
+        {
+            _usage = NormalizeUsageRollover(_usage);
+            _usage.MonthlyVoiceOutputChars += chars;
+            _usage.LastUpdatedUtc = DateTimeOffset.UtcNow;
+            _usageStore?.Save(_usage);
+            snapshot = _usage.Clone();
+        }
+
+        UsageChanged?.Invoke(snapshot);
+    }
+
+    private static UsageSnapshot NormalizeUsageRollover(UsageSnapshot usage)
+    {
+        string nowMonth = DateTime.UtcNow.ToString("yyyy-MM");
+        string nowDay = DateTime.UtcNow.ToString("yyyy-MM-dd");
+
+        if (!string.Equals(usage.MonthKey, nowMonth, StringComparison.Ordinal))
+        {
+            return new UsageSnapshot { MonthKey = nowMonth, DayKey = nowDay };
+        }
+
+        if (!string.Equals(usage.DayKey, nowDay, StringComparison.Ordinal))
+        {
+            usage.DayKey = nowDay;
+            usage.DailyTotalTokens = 0;
+        }
+
+        return usage;
+    }
+
+    private int BeginNewTurnCancellation()
+    {
+        CancelActiveTurnAndAudio();
+        lock (_stateLock)
+        {
+            _activeTurnCts = new CancellationTokenSource();
+            return Interlocked.Increment(ref _turnGeneration);
+        }
+    }
+
+    private void InterruptSpeechOutputOnly()
+    {
+        _audio.FlushPlaybackImmediately();
+        lock (_stateLock)
+        {
+            _ttsCts?.Cancel();
+            _ttsCts?.Dispose();
+            _ttsCts = null;
+        }
+    }
+
+    private void CancelActiveTurnAndAudio()
+    {
+        InterruptSpeechOutputOnly();
+        TaskCompletionSource<bool>? pendingApproval;
+        lock (_stateLock)
+        {
+            _activeTurnCts?.Cancel();
+            _activeTurnCts?.Dispose();
+            _activeTurnCts = null;
+            pendingApproval = _pendingApprovalTcs;
+            _pendingApprovalTcs = null;
+            _pendingApproval = null;
+            ClosePendingToolCallsLocked();
+        }
+
+        ApprovalChanged?.Invoke(null);
+        pendingApproval?.TrySetCanceled();
+    }
+
+    private void SetPhase(AgentPhase phase, string headline)
+    {
+        _phase = phase;
+        _overlay.SetAuraState(phase, _settings.Mode, _settings.ShowScreenAura);
+        PublishStatus(phase, headline);
+    }
+
+    private void PublishError(string message, bool isQuota)
+    {
+        _phase = AgentPhase.Error;
+        _overlay.SetAuraState(_phase, _settings.Mode, _settings.ShowScreenAura);
+        StatusChanged?.Invoke(new AgentStatusUpdate(
+            Phase: AgentPhase.Error,
+            Mode: _settings.Mode,
+            Headline: message,
+            LiveTranscript: _liveTranscript,
+            AssistantSpeech: _assistantSpeech,
+            IsVoiceListening: _voiceListening,
+            IsSpeaking: _audio.IsPlayingAudio,
+            ErrorBanner: message,
+            IsSubscriptionQuotaError: isQuota,
+            IsWakeWordArmed: _isWakeWordArmed,
+            IsPushToTalkActive: _isPushToTalkActive));
+    }
+
+    private void PublishStatus(AgentPhase phase, string headline)
+    {
+        StatusChanged?.Invoke(new AgentStatusUpdate(
+            Phase: phase,
+            Mode: _settings.Mode,
+            Headline: headline,
+            LiveTranscript: _liveTranscript,
+            AssistantSpeech: _assistantSpeech,
+            IsVoiceListening: _voiceListening,
+            IsSpeaking: _audio.IsPlayingAudio,
+            IsWakeWordArmed: _isWakeWordArmed,
+            IsPushToTalkActive: _isPushToTalkActive));
+    }
+
+    private MonitorBounds ResolveMonitor(int requestedIndex)
+    {
+        IReadOnlyList<MonitorBounds> monitors = _screen.GetMonitors();
+        if (monitors.Count == 0)
+        {
+            return new MonitorBounds(0, "PRIMARY", 0, 0, 1920, 1080, 1.0, true);
+        }
+
+        if (requestedIndex >= 0 && requestedIndex < monitors.Count)
+        {
+            return monitors[requestedIndex];
+        }
+
+        return monitors.FirstOrDefault(static m => m.IsPrimary) ?? monitors[0];
+    }
+
+    public static bool TryParseApprovalReply(string text, out bool approved)
+    {
+        string norm = text.Trim().ToLowerInvariant().TrimEnd('.', '!', '?', ',');
+
+        if (norm is "yes" or "yeah" or "yep" or "yup" or "sure" or "approve" or "approved"
+            or "i approve" or "go ahead" or "go for it" or "do it" or "confirm" or "confirmed"
+            or "ok" or "okay" or "yes please" or "yeah do it" or "yes go ahead" or "proceed"
+            or "oui" or "vas-y" or "valide" or "confirme" or "j'approuve" or "ja" or "mach es"
+            || norm.StartsWith("yes ", StringComparison.Ordinal)
+            || norm.StartsWith("yeah ", StringComparison.Ordinal)
+            || norm.StartsWith("i approve", StringComparison.Ordinal)
+            || norm.StartsWith("go ahead", StringComparison.Ordinal))
+        {
+            approved = true;
+            return true;
+        }
+
+        if (norm is "no" or "nope" or "nah" or "deny" or "denied" or "i deny" or "reject"
+            or "cancel" or "stop" or "don't" or "do not" or "no thanks" or "don't do it"
+            or "non" or "annule" or "refuse" or "nein" or "nicht"
+            || norm.StartsWith("no ", StringComparison.Ordinal)
+            || norm.StartsWith("don't ", StringComparison.Ordinal)
+            || norm.StartsWith("cancel ", StringComparison.Ordinal))
+        {
+            approved = false;
+            return true;
+        }
+
+        approved = false;
+        return false;
+    }
+
+    private async Task DisposePrewarmedTtsAsync()
+    {
+        IVoxtralTtsStreamSession? prewarmed;
+        CancellationTokenSource? prewarmedCts;
+        lock (_stateLock)
+        {
+            prewarmed = _prewarmedTtsSession;
+            prewarmedCts = _prewarmedTtsCts;
+            _prewarmedTtsSession = null;
+            _prewarmedTtsCts = null;
+        }
+
+        if (prewarmed is not null)
+        {
+            await prewarmed.DisposeAsync().ConfigureAwait(false);
+        }
+
+        prewarmedCts?.Dispose();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        CancelActivationTimeout();
+        CancelActiveTurnAndAudio();
+        _audio.MicrophoneAudioReady -= OnMicrophoneAudioReady;
+        _audio.PlaybackLevelChanged -= OnPlaybackLevelChanged;
+        _sttClient.SpeechStarted -= OnSttSpeechStarted;
+        _sttClient.TranscriptDelta -= OnSttTranscriptDelta;
+        _sttClient.TranscriptCompleted -= OnSttTranscriptCompleted;
+        _sttClient.ErrorOccurred -= OnSttError;
+        _sttClient.Disconnected -= OnSttUnexpectedDisconnect;
+
+        if (_wakeWordDetector is not null)
+        {
+            _wakeWordDetector.WakeWordDetected -= OnLocalWakeWordDetected;
+            _wakeWordDetector.StatusMessage -= OnWakeWordStatusMessage;
+            _wakeWordDetector.Stop();
+        }
+
+        _audio.StopMicrophone();
+        await _sttClient.DisconnectAsync().ConfigureAwait(false);
+        await DisposePrewarmedTtsAsync().ConfigureAwait(false);
+    }
+}

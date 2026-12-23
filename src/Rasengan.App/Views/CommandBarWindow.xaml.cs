@@ -1,0 +1,1113 @@
+using System.Diagnostics;
+using System.Text;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Threading;
+using Rasengan.Core.Abstractions;
+using Rasengan.Core.Models;
+using Rasengan.Core.Orchestration;
+using Rasengan.Windows.Native;
+using Color = System.Windows.Media.Color;
+using ContextMenu = System.Windows.Controls.ContextMenu;
+using MenuItem = System.Windows.Controls.MenuItem;
+using Separator = System.Windows.Controls.Separator;
+
+namespace Rasengan.App.Views;
+
+/// <summary>
+/// Pure single-orb 60-120 FPS procedural Rasengan floating voice assistant interface.
+/// Click-through by default, OBS-visible, local wake-word standby ("Ninjutsu, activate."),
+/// clear active listening indicator, and manual Push-to-Talk fallback (Ctrl+Alt+Space).
+/// </summary>
+public partial class CommandBarWindow : Window
+{
+    private const string MistralBillingUrl = "https://admin.mistral.ai/subscription";
+    private const string MistralApiKeysUrl = "https://console.mistral.ai/api-keys";
+
+    private readonly RasenganOrchestrator _orchestrator;
+    private readonly ISecretStore _secretStore;
+    private readonly Action _requestExit;
+    private readonly StringBuilder _logBuilder = new();
+    private readonly DispatcherTimer _captionFadeTimer;
+    private bool _listeningPulseRunning;
+    private bool _isSetupOrbExpanded;
+
+    private IReadOnlyList<MonitorBounds> _monitors = Array.Empty<MonitorBounds>();
+    private nint _hwnd;
+    private bool _isRepositionMode;
+    private bool _isMouseCaptured;
+    private bool _didDragOrb;
+    private int _dragStartCursorPxX;
+    private int _dragStartCursorPxY;
+    private double _dragStartWindowLeft;
+    private double _dragStartWindowTop;
+    private double _dragDpiScale = 1.0;
+
+    public CommandBarWindow(
+        RasenganOrchestrator orchestrator,
+        ISecretStore secretStore,
+        Action requestExit)
+    {
+        InitializeComponent();
+        _orchestrator = orchestrator;
+        _secretStore = secretStore;
+        _requestExit = requestExit;
+
+        SourceInitialized += OnSourceInitialized;
+        Loaded += OnLoaded;
+        SizeChanged += OnOrbWindowSizeChanged;
+
+        _captionFadeTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3.2) };
+        _captionFadeTimer.Tick += (_, _) =>
+        {
+            _captionFadeTimer.Stop();
+            FadeCaption(0.0);
+        };
+
+        _orchestrator.StatusChanged += OnStatusChanged;
+        _orchestrator.ApprovalChanged += OnApprovalChanged;
+        _orchestrator.UsageChanged += OnUsageChanged;
+        _orchestrator.ActivityLogged += OnActivityLogged;
+    }
+
+    private void OnSourceInitialized(object? sender, EventArgs e)
+    {
+        _hwnd = new WindowInteropHelper(this).Handle;
+        bool exclude = !_orchestrator.CurrentSettings.VisibleInObs;
+        Win32Interop.ApplyClickThroughAndCaptureExclusion(_hwnd, clickThrough: true, excludeFromCapture: exclude);
+    }
+
+    private async void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        if (_hwnd == nint.Zero)
+        {
+            _hwnd = new WindowInteropHelper(this).Handle;
+        }
+
+        Win32Interop.SetCaptureExclusion(_hwnd, excludeFromCapture: !_orchestrator.CurrentSettings.VisibleInObs);
+
+        RestoreOrDockTopCenter();
+        LoadSettingsIntoUi();
+        UpdateUsageDisplay(_orchestrator.CurrentUsage);
+
+        RasenganSettings s = _orchestrator.CurrentSettings;
+        RasenganOrb.SetVisualState(_orchestrator.CurrentPhase, s.Mode, isVoiceListening: false, s.OrbTheme);
+        RasenganOrb.StartAnimation();
+
+        if (string.IsNullOrWhiteSpace(_secretStore.LoadApiKey()))
+        {
+            OpenOnboardingGuide();
+        }
+        else
+        {
+            UpdateWindowClickThroughState();
+            await _orchestrator.InitializeVoiceModeAsync();
+        }
+    }
+
+    public void EnableOneShotOrbMove()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!IsVisible)
+            {
+                Show();
+            }
+
+            _isRepositionMode = true;
+            UpdateWindowClickThroughState();
+            ShowWhisperCaption("Drag the Rasengan anywhere, then release to lock click-through", persistent: true);
+        });
+    }
+
+    public void RecenterOrb()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            DockTopCenter(clearSavedPosition: true);
+            _isRepositionMode = false;
+            UpdateWindowClickThroughState();
+        });
+    }
+
+    public void ApplyThemeFromTray(string theme)
+    {
+        Dispatcher.BeginInvoke(() => SetOrbTheme(theme));
+    }
+
+    public void SetVisibleInObsFromTray(bool visibleInObs)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            RasenganSettings updated = _orchestrator.CurrentSettings;
+            updated.VisibleInObs = visibleInObs;
+            _orchestrator.UpdateSettings(updated);
+            UpdateWindowClickThroughState();
+        });
+    }
+
+    private void UpdateWindowClickThroughState()
+    {
+        if (_hwnd == nint.Zero)
+        {
+            return;
+        }
+
+        bool needsPointerInput = _isRepositionMode ||
+                                 _isSetupOrbExpanded ||
+                                 RasenganTokenCore.Visibility == Visibility.Visible ||
+                                 SettingsDrawer.Visibility == Visibility.Visible ||
+                                 ApprovalCard.Visibility == Visibility.Visible ||
+                                 ErrorBannerCard.Visibility == Visibility.Visible;
+
+        Win32Interop.SetClickThrough(_hwnd, clickThrough: !needsPointerInput);
+        Win32Interop.SetCaptureExclusion(_hwnd, excludeFromCapture: !_orchestrator.CurrentSettings.VisibleInObs);
+    }
+
+    public void SummonAndFocus()
+    {
+        Dispatcher.BeginInvoke(async () =>
+        {
+            if (!IsVisible)
+            {
+                Show();
+            }
+
+            if (WindowState == WindowState.Minimized)
+            {
+                WindowState = WindowState.Normal;
+            }
+
+            Activate();
+
+            if (!_orchestrator.IsVoiceListening &&
+                !_orchestrator.IsWakeWordArmed &&
+                !string.IsNullOrWhiteSpace(_secretStore.LoadApiKey()))
+            {
+                await _orchestrator.InitializeVoiceModeAsync();
+            }
+        });
+    }
+
+    public void OpenOnboardingGuide()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!IsVisible)
+            {
+                Show();
+            }
+
+            SettingsDrawer.Visibility = Visibility.Collapsed;
+            _isSetupOrbExpanded = true;
+            RasenganOrb.SetSetupMode(true);
+
+            OnboardingStepsPanel.Visibility = Visibility.Visible;
+            OnboardingSuccessPanel.Visibility = Visibility.Collapsed;
+            OnboardingBillingBtn.Visibility = Visibility.Collapsed;
+            OnboardingKeyBox.Clear();
+            OnboardingKeyPlaceholder.Visibility = Visibility.Visible;
+            OnboardingGetKeyBtn.Content = "1. Get API Key at Mistral ↗";
+            OnboardingGetKeyBtn.Background = new SolidColorBrush(Color.FromRgb(37, 99, 235));
+            OnboardingStatusText.Text = "Encrypted locally (DPAPI) · Say \"activate\"";
+            OnboardingStatusText.Foreground = new SolidColorBrush(Color.FromRgb(148, 163, 184));
+
+            AnimateOrbMorph(expanded: true);
+            UpdateWindowClickThroughState();
+            Activate();
+            OnboardingKeyBox.Focus();
+        });
+    }
+
+    private void AnimateOrbMorph(bool expanded)
+    {
+        double targetSize = expanded ? 408.0 : 148.0;
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var sizeDur = TimeSpan.FromMilliseconds(expanded ? 280 : 240);
+
+        OrbContainer.BeginAnimation(WidthProperty, new DoubleAnimation(targetSize, sizeDur) { EasingFunction = ease });
+        OrbContainer.BeginAnimation(HeightProperty, new DoubleAnimation(targetSize, sizeDur) { EasingFunction = ease });
+
+        if (expanded)
+        {
+            RasenganTokenCore.Visibility = Visibility.Visible;
+            var fadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(220))
+            {
+                BeginTime = TimeSpan.FromMilliseconds(80),
+                EasingFunction = ease
+            };
+            RasenganTokenCore.BeginAnimation(OpacityProperty, fadeIn);
+        }
+        else
+        {
+            var fadeOut = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(150));
+            fadeOut.Completed += (_, _) =>
+            {
+                if (!_isSetupOrbExpanded)
+                {
+                    RasenganTokenCore.Visibility = Visibility.Collapsed;
+                    UpdateWindowClickThroughState();
+                }
+            };
+            RasenganTokenCore.BeginAnimation(OpacityProperty, fadeOut);
+        }
+    }
+
+    public void OpenSettingsPopover()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!IsVisible)
+            {
+                Show();
+            }
+
+            if (_isSetupOrbExpanded)
+            {
+                _isSetupOrbExpanded = false;
+                RasenganOrb.SetSetupMode(false);
+                AnimateOrbMorph(expanded: false);
+            }
+
+            LoadSettingsIntoUi();
+            UpdateUsageDisplay(_orchestrator.CurrentUsage);
+            SettingsDrawer.Visibility = Visibility.Visible;
+            UpdateWindowClickThroughState();
+            Activate();
+        });
+    }
+
+    public void UpdateAudioOrbLevel(float normalizedLevel)
+    {
+        RasenganOrb.SetAudioLevel(normalizedLevel);
+    }
+
+    private void RestoreOrDockTopCenter()
+    {
+        RasenganSettings s = _orchestrator.CurrentSettings;
+        if (s.SavedOrbLeft.HasValue && s.SavedOrbTop.HasValue &&
+            double.IsFinite(s.SavedOrbLeft.Value) && double.IsFinite(s.SavedOrbTop.Value))
+        {
+            Left = s.SavedOrbLeft.Value;
+            Top = s.SavedOrbTop.Value;
+            return;
+        }
+
+        DockTopCenter(clearSavedPosition: false);
+    }
+
+    private void DockTopCenter(bool clearSavedPosition = true)
+    {
+        IReadOnlyList<MonitorBounds> monitors = _orchestrator.GetAvailableMonitors();
+        RasenganSettings s = _orchestrator.CurrentSettings;
+        MonitorBounds active = monitors.Count > 0 && s.MonitorIndex >= 0 && s.MonitorIndex < monitors.Count
+            ? monitors[s.MonitorIndex]
+            : (monitors.FirstOrDefault(static m => m.IsPrimary) ?? new MonitorBounds(0, "PRIMARY", 0, 0, 1920, 1080, 1.0, true));
+
+        double scale = Math.Max(0.5, active.DpiScale);
+        double monLeft = active.Left / scale;
+        double monTop = active.Top / scale;
+        double monWidth = active.Width / scale;
+        double monHeight = active.Height / scale;
+
+        double winW = ActualWidth > 0 ? ActualWidth : 160.0;
+        Left = monLeft + ((monWidth - winW) / 2.0);
+        Top = monTop + Math.Max(18.0, (monHeight * 0.11) - 32.0);
+
+        if (clearSavedPosition)
+        {
+            s.SavedOrbLeft = null;
+            s.SavedOrbTop = null;
+            _orchestrator.UpdateSettings(s);
+        }
+    }
+
+    private void OnOrbWindowSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        // Keep the Rasengan horizontally centered on the exact same screen X whenever a caption/drawer expands or collapses!
+        if (e.WidthChanged && e.PreviousSize.Width > 0 && IsLoaded && !_isMouseCaptured)
+        {
+            double deltaW = e.NewSize.Width - e.PreviousSize.Width;
+            Left -= deltaW * 0.5;
+        }
+    }
+
+    private void LoadSettingsIntoUi()
+    {
+        RasenganSettings s = _orchestrator.CurrentSettings;
+        _monitors = _orchestrator.GetAvailableMonitors();
+
+        ModeCombo.ItemsSource = new[] { AgentMode.Act, AgentMode.Guide };
+        ModeCombo.SelectedItem = s.Mode;
+
+        VisionModelCombo.ItemsSource = RasenganSettings.AvailableVisionModels;
+        VisionModelCombo.SelectedItem = RasenganSettings.AvailableVisionModels.Contains(s.VisionModel)
+            ? s.VisionModel
+            : RasenganSettings.AvailableVisionModels[0];
+
+        VoiceCombo.ItemsSource = RasenganSettings.AvailableVoices;
+        VoiceCombo.SelectedItem = RasenganSettings.AvailableVoices.Contains(s.VoiceId)
+            ? s.VoiceId
+            : RasenganSettings.AvailableVoices[0];
+
+        OrbThemeCombo.ItemsSource = new[] { "RasenganBlue", "MistralFlame" };
+        OrbThemeCombo.SelectedItem = string.Equals(s.OrbTheme, "MistralFlame", StringComparison.OrdinalIgnoreCase)
+            ? "MistralFlame"
+            : "RasenganBlue";
+
+        MonitorCombo.ItemsSource = _monitors
+            .Select(m => $"Display {m.Index + 1} ({m.Width}x{m.Height}{(m.IsPrimary ? ", Primary" : "")})")
+            .ToList();
+        MonitorCombo.SelectedIndex = s.MonitorIndex >= 0 && s.MonitorIndex < _monitors.Count ? s.MonitorIndex : 0;
+
+        ActivationModeCombo.ItemsSource = new[]
+        {
+            VoiceActivationMode.WakeWordOnly,
+            VoiceActivationMode.PushToTalkOnly,
+            VoiceActivationMode.Continuous
+        };
+        ActivationModeCombo.SelectedItem = s.ActivationMode;
+        WakePhraseBox.Text = string.IsNullOrWhiteSpace(s.WakePhrase) ? "activate" : s.WakePhrase;
+
+        SubOnlyCheck.IsChecked = s.SubscriptionOnlyMode;
+        MonthlyTokenCapBox.Text = s.LocalMonthlyTokenCap.ToString();
+        VisibleInObsCheck.IsChecked = s.VisibleInObs;
+        HeadphonesCheck.IsChecked = s.HeadphonesFullDuplex;
+        ApprovalGateCheck.IsChecked = s.RequireApprovalForRiskyActions;
+        ScreenAuraCheck.IsChecked = s.ShowScreenAura;
+        SmoothGlideCheck.IsChecked = s.ShowAgentCursor;
+
+        string? key = _secretStore.LoadApiKey();
+        ApiKeyStatusBadge.Text = string.IsNullOrWhiteSpace(key) ? "Key: Not set" : "Key: Saved (DPAPI)";
+        ApiKeyStatusBadge.Foreground = new SolidColorBrush(string.IsNullOrWhiteSpace(key)
+            ? Color.FromRgb(248, 113, 113)
+            : Color.FromRgb(52, 211, 153));
+    }
+
+    private void OnUsageChanged(UsageSnapshot usage) =>
+        Dispatcher.BeginInvoke(() => UpdateUsageDisplay(usage));
+
+    private void UpdateUsageDisplay(UsageSnapshot usage)
+    {
+        double voiceMin = usage.MonthlyVoiceInputSeconds / 60.0;
+        UsageSummaryText.Text =
+            $"Month ({usage.MonthKey}): {usage.MonthlyTotalTokens:N0} tok · {usage.MonthlyApiCalls} calls · {voiceMin:0.1}m voice";
+    }
+
+    private void OnStatusChanged(AgentStatusUpdate status)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            string theme = _orchestrator.CurrentSettings.OrbTheme;
+            RasenganOrb.SetVisualState(status.Phase, status.Mode, status.IsVoiceListening, theme);
+            UpdateListeningIndicator(status);
+
+            Color dotColor = status.Phase is AgentPhase.Error or AgentPhase.AwaitingApproval
+                ? Color.FromRgb(239, 68, 68)
+                : status.Mode == AgentMode.Guide
+                    ? Color.FromRgb(52, 245, 212)
+                    : string.Equals(theme, "MistralFlame", StringComparison.OrdinalIgnoreCase)
+                        ? Color.FromRgb(255, 140, 26)
+                        : Color.FromRgb(56, 224, 255);
+            CaptionDot.Fill = new SolidColorBrush(dotColor);
+
+            if (!string.IsNullOrWhiteSpace(status.ErrorBanner))
+            {
+                ErrorBannerText.Text = status.ErrorBanner;
+                OpenBillingFromBannerBtn.Visibility = status.IsSubscriptionQuotaError
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+                ErrorBannerCard.Visibility = Visibility.Visible;
+                UpdateWindowClickThroughState();
+                FadeCaption(0.0);
+                return;
+            }
+
+            if (status.Phase is AgentPhase.Thinking or AgentPhase.Acting or AgentPhase.Listening)
+            {
+                if (ErrorBannerCard.Visibility == Visibility.Visible)
+                {
+                    ErrorBannerCard.Visibility = Visibility.Collapsed;
+                    UpdateWindowClickThroughState();
+                }
+            }
+
+            bool isQuietStandby = (status.Phase is AgentPhase.Listening or AgentPhase.Idle) &&
+                                  (status.Headline.StartsWith("Listening", StringComparison.OrdinalIgnoreCase) ||
+                                   status.Headline.StartsWith("Standby", StringComparison.OrdinalIgnoreCase) ||
+                                   status.Headline.StartsWith("PUSH-TO-TALK", StringComparison.OrdinalIgnoreCase));
+
+            if (!string.IsNullOrWhiteSpace(status.Headline))
+            {
+                ShowWhisperCaption(
+                    status.Headline,
+                    persistent: status.Phase is AgentPhase.Thinking or AgentPhase.Acting or AgentPhase.AwaitingApproval,
+                    shortDuration: isQuietStandby);
+            }
+        });
+    }
+
+    private void UpdateListeningIndicator(AgentStatusUpdate status)
+    {
+        bool showIndicator = status.IsVoiceListening || status.Phase == AgentPhase.Listening;
+        if (!showIndicator)
+        {
+            if (ListeningIndicatorBadge.Visibility != Visibility.Collapsed)
+            {
+                ListeningIndicatorBadge.Visibility = Visibility.Collapsed;
+            }
+
+            if (_listeningPulseRunning)
+            {
+                ListeningPulseDot.BeginAnimation(OpacityProperty, null);
+                ListeningPulseDot.Opacity = 1.0;
+                _listeningPulseRunning = false;
+            }
+
+            return;
+        }
+
+        if (status.IsPushToTalkActive)
+        {
+            ListeningIndicatorText.Text = "PUSH-TO-TALK · RELEASE TO SEND";
+            ListeningIndicatorBadge.Background = new SolidColorBrush(Color.FromArgb(238, 36, 21, 5));
+            ListeningIndicatorBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+            ListeningPulseDot.Fill = new SolidColorBrush(Color.FromRgb(251, 191, 36));
+        }
+        else if (_orchestrator.CurrentSettings.ActivationMode == VoiceActivationMode.Continuous)
+        {
+            ListeningIndicatorText.Text = "LISTENING (CONTINUOUS)";
+            ListeningIndicatorBadge.Background = new SolidColorBrush(Color.FromArgb(238, 5, 35, 27));
+            ListeningIndicatorBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(16, 185, 129));
+            ListeningPulseDot.Fill = new SolidColorBrush(Color.FromRgb(52, 211, 153));
+        }
+        else
+        {
+            ListeningIndicatorText.Text = status.IsVoiceListening ? "LISTENING — SPEAK NOW" : "ACTIVATING MIC…";
+            ListeningIndicatorBadge.Background = new SolidColorBrush(Color.FromArgb(238, 5, 35, 27));
+            ListeningIndicatorBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(16, 185, 129));
+            ListeningPulseDot.Fill = new SolidColorBrush(Color.FromRgb(52, 211, 153));
+        }
+
+        if (ListeningIndicatorBadge.Visibility != Visibility.Visible)
+        {
+            ListeningIndicatorBadge.Visibility = Visibility.Visible;
+        }
+
+        if (!_listeningPulseRunning)
+        {
+            var pulse = new DoubleAnimation(1.0, 0.25, TimeSpan.FromMilliseconds(520))
+            {
+                AutoReverse = true,
+                RepeatBehavior = RepeatBehavior.Forever
+            };
+            ListeningPulseDot.BeginAnimation(OpacityProperty, pulse);
+            _listeningPulseRunning = true;
+        }
+    }
+
+    private void ShowWhisperCaption(string text, bool persistent, bool shortDuration = false)
+    {
+        CaptionText.Text = text;
+        CaptionPill.Visibility = Visibility.Visible;
+        FadeCaption(1.0);
+        _captionFadeTimer.Stop();
+
+        if (!persistent)
+        {
+            _captionFadeTimer.Interval = TimeSpan.FromSeconds(shortDuration ? 1.8 : 3.2);
+            _captionFadeTimer.Start();
+        }
+    }
+
+    private void FadeCaption(double targetOpacity)
+    {
+        var anim = new DoubleAnimation(targetOpacity, TimeSpan.FromMilliseconds(200));
+        if (targetOpacity <= 0.01)
+        {
+            anim.Completed += (_, _) =>
+            {
+                if (CaptionPill.Opacity <= 0.02)
+                {
+                    CaptionPill.Visibility = Visibility.Collapsed;
+                }
+            };
+        }
+
+        CaptionPill.BeginAnimation(OpacityProperty, anim);
+    }
+
+    private void OnApprovalChanged(ApprovalRequest? request)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (request is null)
+            {
+                ApprovalCard.Visibility = Visibility.Collapsed;
+                UpdateWindowClickThroughState();
+                return;
+            }
+
+            ApprovalCategoryText.Text = request.Risk.Category.ToUpperInvariant();
+            ApprovalReasonText.Text = $"{request.Risk.Reason}\nTarget: {request.TargetDescription}";
+            ApprovalCard.Visibility = Visibility.Visible;
+            UpdateWindowClickThroughState();
+        });
+    }
+
+    private void OnActivityLogged(string message)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            string line = $"[{DateTime.Now:HH:mm:ss}] {message}";
+            if (_logBuilder.Length > 4000)
+            {
+                _logBuilder.Remove(0, 1500);
+            }
+
+            if (_logBuilder.Length > 0)
+            {
+                _logBuilder.AppendLine();
+            }
+
+            _logBuilder.Append(line);
+            ActivityLogText.Text = _logBuilder.ToString();
+            LogScrollViewer.ScrollToEnd();
+        });
+    }
+
+    // Bulletproof 120Hz Win32 cursor-tracked dragging: works across ALL monitors & DPI scales with zero glitching!
+    private void OnOrbMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        // Let clicks inside the expanded circular API-Token Asker interact normally with buttons/PasswordBox
+        if (_isSetupOrbExpanded && RasenganTokenCore.IsMouseOver)
+        {
+            return;
+        }
+
+        if (!Win32Interop.GetCursorPos(out Win32Interop.POINT pt))
+        {
+            return;
+        }
+
+        _isMouseCaptured = OrbContainer.CaptureMouse();
+        _didDragOrb = false;
+        _dragStartCursorPxX = pt.X;
+        _dragStartCursorPxY = pt.Y;
+        _dragStartWindowLeft = Left;
+        _dragStartWindowTop = Top;
+
+        PresentationSource? src = PresentationSource.FromVisual(this);
+        _dragDpiScale = src?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
+        if (_dragDpiScale <= 0.1)
+        {
+            _dragDpiScale = 1.0;
+        }
+
+        e.Handled = true;
+    }
+
+    private void OnOrbMouseMove(object sender, System.Windows.Input.MouseEventArgs e)
+    {
+        if (!_isMouseCaptured || e.LeftButton != MouseButtonState.Pressed)
+        {
+            return;
+        }
+
+        if (!Win32Interop.GetCursorPos(out Win32Interop.POINT pt))
+        {
+            return;
+        }
+
+        int dx = pt.X - _dragStartCursorPxX;
+        int dy = pt.Y - _dragStartCursorPxY;
+
+        if (!_didDragOrb && (Math.Abs(dx) >= 4 || Math.Abs(dy) >= 4))
+        {
+            _didDragOrb = true;
+        }
+
+        if (_didDragOrb)
+        {
+            Left = _dragStartWindowLeft + (dx / _dragDpiScale);
+            Top = _dragStartWindowTop + (dy / _dragDpiScale);
+        }
+    }
+
+    private async void OnOrbMouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isMouseCaptured)
+        {
+            return;
+        }
+
+        bool wasDragged = _didDragOrb;
+        _isMouseCaptured = false;
+        _didDragOrb = false;
+        OrbContainer.ReleaseMouseCapture();
+        e.Handled = true;
+
+        if (wasDragged)
+        {
+            RasenganSettings updated = _orchestrator.CurrentSettings;
+            updated.SavedOrbLeft = Left;
+            updated.SavedOrbTop = Top;
+            _orchestrator.UpdateSettings(updated);
+        }
+
+        // Automatically re-lock 100% click-through right after repositioning!
+        if (_isRepositionMode)
+        {
+            _isRepositionMode = false;
+            UpdateWindowClickThroughState();
+            ShowWhisperCaption("Orb position locked (click-through active)", persistent: false, shortDuration: true);
+            return;
+        }
+
+        if (wasDragged)
+        {
+            return;
+        }
+
+        // Single clean tap on the Rasengan: stop/interrupt if busy, otherwise pause/resume voice
+        if (_orchestrator.CurrentPhase is AgentPhase.Thinking or AgentPhase.Acting or AgentPhase.AwaitingApproval)
+        {
+            _orchestrator.EmergencyStop("Paused — talk whenever ready");
+            return;
+        }
+
+        await _orchestrator.ToggleVoiceListeningAsync();
+    }
+
+    private void OnOrbRightClick(object sender, MouseButtonEventArgs e)
+    {
+        RasenganSettings s = _orchestrator.CurrentSettings;
+        var menu = new ContextMenu();
+
+        var pttItem = new MenuItem { Header = "Push-to-Talk (Listen Once)" };
+        pttItem.Click += (_, _) => _ = _orchestrator.TriggerManualListenOnceAsync();
+
+        var standbyItem = new MenuItem { Header = "Standby (Wake-Word Only)" };
+        standbyItem.Click += (_, _) => _ = _orchestrator.ArmStandbyAsync();
+
+        var actItem = new MenuItem { Header = "Act Mode (Desktop Control)", IsCheckable = true, IsChecked = s.Mode == AgentMode.Act };
+        actItem.Click += (_, _) => _orchestrator.SetMode(AgentMode.Act);
+
+        var guideItem = new MenuItem { Header = "Guide Mode (Overlay Coaching Only)", IsCheckable = true, IsChecked = s.Mode == AgentMode.Guide };
+        guideItem.Click += (_, _) => _orchestrator.SetMode(AgentMode.Guide);
+
+        var blueTheme = new MenuItem { Header = "Rasengan Classic Blue", IsCheckable = true, IsChecked = !string.Equals(s.OrbTheme, "MistralFlame", StringComparison.OrdinalIgnoreCase) };
+        blueTheme.Click += (_, _) => SetOrbTheme("RasenganBlue");
+
+        var flameTheme = new MenuItem { Header = "Kyuubi Mistral Flame", IsCheckable = true, IsChecked = string.Equals(s.OrbTheme, "MistralFlame", StringComparison.OrdinalIgnoreCase) };
+        flameTheme.Click += (_, _) => SetOrbTheme("MistralFlame");
+
+        var fastBrain = new MenuItem { Header = "Turbo Brain: mistral-small-latest (~470ms)", IsCheckable = true, IsChecked = s.VisionModel == "mistral-small-latest" };
+        fastBrain.Click += (_, _) => SetQuickModel("mistral-small-latest");
+
+        var ultraBrain = new MenuItem { Header = "Ultra-Turbo: ministral-8b-latest (~435ms)", IsCheckable = true, IsChecked = s.VisionModel == "ministral-8b-latest" };
+        ultraBrain.Click += (_, _) => SetQuickModel("ministral-8b-latest");
+
+        var frontierBrain = new MenuItem { Header = "Frontier Brain: mistral-5-flash (~640ms)", IsCheckable = true, IsChecked = s.VisionModel == "mistral-5-flash" };
+        frontierBrain.Click += (_, _) => SetQuickModel("mistral-5-flash");
+
+        var recenterItem = new MenuItem { Header = "Re-center Orb (Top Center)" };
+        recenterItem.Click += (_, _) => DockTopCenter(clearSavedPosition: true);
+
+        var clearItem = new MenuItem { Header = "Clear Overlays & Reset Session" };
+        clearItem.Click += (_, _) =>
+        {
+            ErrorBannerCard.Visibility = Visibility.Collapsed;
+            _orchestrator.ResetConversation();
+        };
+
+        var settingsItem = new MenuItem { Header = "Settings & Sub Usage…" };
+        settingsItem.Click += (_, _) => OpenSettingsPopover();
+
+        var quitItem = new MenuItem { Header = "Quit Rasengan" };
+        quitItem.Click += (_, _) => _requestExit();
+
+        menu.Items.Add(pttItem);
+        menu.Items.Add(standbyItem);
+        menu.Items.Add(new Separator());
+        menu.Items.Add(actItem);
+        menu.Items.Add(guideItem);
+        menu.Items.Add(new Separator());
+        menu.Items.Add(blueTheme);
+        menu.Items.Add(flameTheme);
+        menu.Items.Add(new Separator());
+        menu.Items.Add(fastBrain);
+        menu.Items.Add(ultraBrain);
+        menu.Items.Add(frontierBrain);
+        menu.Items.Add(new Separator());
+        menu.Items.Add(recenterItem);
+        menu.Items.Add(clearItem);
+        menu.Items.Add(settingsItem);
+        menu.Items.Add(new Separator());
+        menu.Items.Add(quitItem);
+
+        menu.PlacementTarget = OrbContainer;
+        menu.IsOpen = true;
+    }
+
+    private void SetOrbTheme(string theme)
+    {
+        RasenganSettings updated = _orchestrator.CurrentSettings;
+        updated.OrbTheme = theme;
+        _orchestrator.UpdateSettings(updated);
+        RasenganOrb.SetVisualState(_orchestrator.CurrentPhase, updated.Mode, _orchestrator.IsVoiceListening, theme);
+    }
+
+    private void SetQuickModel(string modelId)
+    {
+        RasenganSettings updated = _orchestrator.CurrentSettings;
+        updated.VisionModel = modelId;
+        _orchestrator.UpdateSettings(updated);
+    }
+
+    private void OnDismissErrorBannerClick(object sender, RoutedEventArgs e)
+    {
+        ErrorBannerCard.Visibility = Visibility.Collapsed;
+        UpdateWindowClickThroughState();
+    }
+
+    private void OnApproveApprovalClick(object sender, RoutedEventArgs e) =>
+        _orchestrator.ResolveApproval(true);
+
+    private void OnDenyApprovalClick(object sender, RoutedEventArgs e) =>
+        _orchestrator.ResolveApproval(false);
+
+    private void OnOnboardingKeyPasswordChanged(object sender, RoutedEventArgs e)
+    {
+        OnboardingKeyPlaceholder.Visibility = string.IsNullOrEmpty(OnboardingKeyBox.Password)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private async void OnOnboardingKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            await ConnectFromOnboardingAsync(OnboardingKeyBox.Password.Trim());
+        }
+        else if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            CollapseOnboardingOrb();
+        }
+    }
+
+    private void OnOnboardingOpenConsoleClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(MistralApiKeysUrl) { UseShellExecute = true });
+            OnboardingGetKeyBtn.Content = "✓ Browser Opened — Copy Key";
+            OnboardingGetKeyBtn.Background = new SolidColorBrush(Color.FromRgb(16, 185, 129));
+            OnboardingStatusText.Text = "Copy your new key at Mistral, then click 'Paste & Go'!";
+            OnboardingStatusText.Foreground = new SolidColorBrush(Color.FromRgb(56, 224, 255));
+        }
+        catch (Exception ex)
+        {
+            OnboardingStatusText.Text = $"Could not open browser: {ex.Message}";
+            OnboardingStatusText.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
+        }
+    }
+
+    private async void OnOnboardingPasteConnectClick(object sender, RoutedEventArgs e)
+    {
+        string key = string.Empty;
+        try
+        {
+            if (System.Windows.Clipboard.ContainsText())
+            {
+                key = System.Windows.Clipboard.GetText().Trim();
+            }
+        }
+        catch
+        {
+        }
+
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            key = OnboardingKeyBox.Password.Trim();
+        }
+
+        await ConnectFromOnboardingAsync(key);
+    }
+
+    private async void OnOnboardingManualConnectClick(object sender, RoutedEventArgs e) =>
+        await ConnectFromOnboardingAsync(OnboardingKeyBox.Password.Trim());
+
+    private async Task ConnectFromOnboardingAsync(string candidateKey)
+    {
+        if (string.IsNullOrWhiteSpace(candidateKey) ||
+            candidateKey.Length < 12 ||
+            candidateKey.Contains(' ') ||
+            candidateKey.Contains('\n'))
+        {
+            OnboardingStatusText.Text = "Copy your key from Mistral or paste it above first.";
+            OnboardingStatusText.Foreground = new SolidColorBrush(Color.FromRgb(251, 191, 36));
+            return;
+        }
+
+        OnboardingPasteConnectBtn.IsEnabled = false;
+        OnboardingManualConnectBtn.IsEnabled = false;
+        OnboardingBillingBtn.Visibility = Visibility.Collapsed;
+        OnboardingStatusText.Text = "Verifying with Mistral AI…";
+        OnboardingStatusText.Foreground = new SolidColorBrush(Color.FromRgb(56, 224, 255));
+
+        try
+        {
+            ConnectionCheckResult result = await _orchestrator.VerifyConnectionAsync(candidateKey);
+            if (!result.Ok)
+            {
+                OnboardingStatusText.Text = result.Summary;
+                OnboardingStatusText.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
+                OnboardingBillingBtn.Visibility = result.IsBillingBlocked ||
+                                                  result.Summary.Contains("402", StringComparison.Ordinal) ||
+                                                  result.Summary.Contains("403", StringComparison.Ordinal)
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+                return;
+            }
+
+            RasenganSettings updated = _orchestrator.CurrentSettings;
+            if (!result.HasRequestedVisionModel && !string.IsNullOrWhiteSpace(result.RecommendedModel))
+            {
+                updated.VisionModel = result.RecommendedModel;
+            }
+
+            _orchestrator.UpdateSettings(updated, candidateKey);
+            OnboardingKeyBox.Clear();
+            LoadSettingsIntoUi();
+            await _orchestrator.InitializeVoiceModeAsync();
+
+            OnboardingStepsPanel.Visibility = Visibility.Collapsed;
+            OnboardingSuccessDetail.Text =
+                $"{updated.VisionModel} ready\nSay \"{_orchestrator.CurrentSettings.WakePhrase}\" anytime";
+            OnboardingSuccessPanel.Visibility = Visibility.Visible;
+
+            // Smoothly shrink the giant Rasengan sphere back into the sleek click-through floating orb!
+            _ = Task.Delay(1650).ContinueWith(_ => Dispatcher.BeginInvoke(CollapseOnboardingOrb));
+        }
+        finally
+        {
+            OnboardingPasteConnectBtn.IsEnabled = true;
+            OnboardingManualConnectBtn.IsEnabled = true;
+        }
+    }
+
+    private void CollapseOnboardingOrb()
+    {
+        if (!_isSetupOrbExpanded)
+        {
+            return;
+        }
+
+        _isSetupOrbExpanded = false;
+        RasenganOrb.SetSetupMode(false);
+        AnimateOrbMorph(expanded: false);
+    }
+
+    private void OnCloseOnboardingClick(object sender, RoutedEventArgs e) =>
+        CollapseOnboardingOrb();
+
+    private void OnOpenOnboardingFromSettingsClick(object sender, RoutedEventArgs e) =>
+        OpenOnboardingGuide();
+
+    private void OnOpenMistralConsoleClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(MistralApiKeysUrl) { UseShellExecute = true });
+            ConnectionTestResultText.Text = "Browser opened — create & copy a key, then click '2. Paste & Connect'.";
+            ConnectionTestResultText.Foreground = new SolidColorBrush(Color.FromRgb(56, 224, 255));
+        }
+        catch (Exception ex)
+        {
+            ConnectionTestResultText.Text = $"Could not open browser: {ex.Message}";
+            ConnectionTestResultText.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
+        }
+    }
+
+    private async void OnPasteAndConnectClick(object sender, RoutedEventArgs e)
+    {
+        string clipboardKey = string.Empty;
+        try
+        {
+            if (System.Windows.Clipboard.ContainsText())
+            {
+                clipboardKey = System.Windows.Clipboard.GetText().Trim();
+            }
+        }
+        catch
+        {
+        }
+
+        if (string.IsNullOrWhiteSpace(clipboardKey) && !string.IsNullOrWhiteSpace(ApiKeyBox.Password))
+        {
+            clipboardKey = ApiKeyBox.Password.Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(clipboardKey) || clipboardKey.Length < 12 || clipboardKey.Contains(' ') || clipboardKey.Contains('\n'))
+        {
+            ConnectionTestResultText.Text = "Copy your Mistral API key from console.mistral.ai/api-keys first, then click Paste & Connect.";
+            ConnectionTestResultText.Foreground = new SolidColorBrush(Color.FromRgb(251, 191, 36));
+            return;
+        }
+
+        PasteAndConnectBtn.IsEnabled = false;
+        TestConnectionBtn.IsEnabled = false;
+        ConnectionTestResultText.Text = "Verifying Mistral connection…";
+        ConnectionTestResultText.Foreground = new SolidColorBrush(Color.FromRgb(56, 224, 255));
+
+        try
+        {
+            ConnectionCheckResult result = await _orchestrator.VerifyConnectionAsync(clipboardKey);
+            if (!result.Ok)
+            {
+                ConnectionTestResultText.Text = result.Summary;
+                ConnectionTestResultText.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
+                return;
+            }
+
+            RasenganSettings updated = _orchestrator.CurrentSettings;
+            if (!result.HasRequestedVisionModel && !string.IsNullOrWhiteSpace(result.RecommendedModel))
+            {
+                updated.VisionModel = result.RecommendedModel;
+            }
+
+            _orchestrator.UpdateSettings(updated, clipboardKey);
+            ApiKeyBox.Clear();
+            LoadSettingsIntoUi();
+            ConnectionTestResultText.Text = result.Summary;
+            ConnectionTestResultText.Foreground = new SolidColorBrush(Color.FromRgb(52, 211, 153));
+            SettingsDrawer.Visibility = Visibility.Collapsed;
+            UpdateWindowClickThroughState();
+            await _orchestrator.InitializeVoiceModeAsync();
+            ShowWhisperCaption($"Connected! Say \"{_orchestrator.CurrentSettings.WakePhrase}\" anytime.", persistent: false);
+        }
+        finally
+        {
+            PasteAndConnectBtn.IsEnabled = true;
+            TestConnectionBtn.IsEnabled = true;
+        }
+    }
+
+    private async void OnClearApiKeyClick(object sender, RoutedEventArgs e)
+    {
+        _orchestrator.UpdateSettings(_orchestrator.CurrentSettings, newApiKey: string.Empty);
+        ApiKeyBox.Clear();
+        await _orchestrator.ArmStandbyAsync("Signed out — click '1. Sign in to Mistral' to connect");
+        LoadSettingsIntoUi();
+        ConnectionTestResultText.Text = "Local Mistral key cleared from this PC.";
+        ConnectionTestResultText.Foreground = new SolidColorBrush(Color.FromRgb(251, 191, 36));
+    }
+
+    private void OnOpenBillingClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(MistralBillingUrl) { UseShellExecute = true });
+        }
+        catch
+        {
+        }
+    }
+
+    private void OnResetUsageClick(object sender, RoutedEventArgs e) =>
+        _orchestrator.ResetLocalUsageCounters();
+
+    private async void OnTestConnectionClick(object sender, RoutedEventArgs e)
+    {
+        TestConnectionBtn.IsEnabled = false;
+        ConnectionTestResultText.Text = "Testing Mistral connection…";
+        ConnectionTestResultText.Foreground = new SolidColorBrush(Color.FromRgb(56, 224, 255));
+
+        try
+        {
+            string? enteredKey = string.IsNullOrWhiteSpace(ApiKeyBox.Password) ? null : ApiKeyBox.Password;
+            ConnectionCheckResult result = await _orchestrator.VerifyConnectionAsync(enteredKey);
+            ConnectionTestResultText.Text = result.Summary;
+            ConnectionTestResultText.Foreground = new SolidColorBrush(result.Ok
+                ? Color.FromRgb(52, 211, 153)
+                : Color.FromRgb(248, 113, 113));
+        }
+        finally
+        {
+            TestConnectionBtn.IsEnabled = true;
+        }
+    }
+
+    private async void OnPushToTalkNowClick(object sender, RoutedEventArgs e)
+    {
+        SettingsDrawer.Visibility = Visibility.Collapsed;
+        UpdateWindowClickThroughState();
+        await _orchestrator.TriggerManualListenOnceAsync();
+    }
+
+    private void OnCloseSettingsClick(object sender, RoutedEventArgs e)
+    {
+        SettingsDrawer.Visibility = Visibility.Collapsed;
+        UpdateWindowClickThroughState();
+    }
+
+    private async void OnSaveSettingsClick(object sender, RoutedEventArgs e)
+    {
+        RasenganSettings updated = _orchestrator.CurrentSettings;
+        if (ModeCombo.SelectedItem is AgentMode m) updated.Mode = m;
+        if (VisionModelCombo.SelectedItem is string vm) updated.VisionModel = vm;
+        if (VoiceCombo.SelectedItem is string v) updated.VoiceId = v;
+        if (OrbThemeCombo.SelectedItem is string th) updated.OrbTheme = th;
+        if (MonitorCombo.SelectedIndex >= 0) updated.MonitorIndex = MonitorCombo.SelectedIndex;
+        if (ActivationModeCombo.SelectedItem is VoiceActivationMode am) updated.ActivationMode = am;
+
+        string phrase = WakePhraseBox.Text.Trim();
+        updated.WakePhrase = string.IsNullOrWhiteSpace(phrase) ? "activate" : phrase;
+
+        updated.SubscriptionOnlyMode = SubOnlyCheck.IsChecked == true;
+        updated.LocalMonthlyTokenCap = long.TryParse(MonthlyTokenCapBox.Text.Trim(), out long cap) && cap > 0 ? cap : 0;
+        updated.VisibleInObs = VisibleInObsCheck.IsChecked == true;
+        updated.HeadphonesFullDuplex = HeadphonesCheck.IsChecked == true;
+        updated.RequireApprovalForRiskyActions = ApprovalGateCheck.IsChecked == true;
+        updated.ShowScreenAura = ScreenAuraCheck.IsChecked == true;
+        updated.ShowAgentCursor = SmoothGlideCheck.IsChecked == true;
+        updated.AnimateCursorGlide = false;
+        updated.VoiceOutputEnabled = true;
+
+        string? enteredKey = string.IsNullOrWhiteSpace(ApiKeyBox.Password) ? null : ApiKeyBox.Password;
+        bool hadApiKeyBefore = !string.IsNullOrWhiteSpace(_secretStore.LoadApiKey());
+        _orchestrator.UpdateSettings(updated, enteredKey);
+        RasenganOrb.SetVisualState(_orchestrator.CurrentPhase, updated.Mode, _orchestrator.IsVoiceListening, updated.OrbTheme);
+        ApiKeyBox.Clear();
+        SettingsDrawer.Visibility = Visibility.Collapsed;
+        UpdateWindowClickThroughState();
+
+        if ((!hadApiKeyBefore && !string.IsNullOrWhiteSpace(_secretStore.LoadApiKey())) ||
+            (!_orchestrator.IsVoiceListening && !_orchestrator.IsWakeWordArmed && !string.IsNullOrWhiteSpace(_secretStore.LoadApiKey())))
+        {
+            await _orchestrator.InitializeVoiceModeAsync();
+        }
+    }
+
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        e.Cancel = true;
+        Hide();
+    }
+
+    public void DetachEvents()
+    {
+        RasenganOrb.StopAnimation();
+        _captionFadeTimer.Stop();
+        _orchestrator.StatusChanged -= OnStatusChanged;
+        _orchestrator.ApprovalChanged -= OnApprovalChanged;
+        _orchestrator.UsageChanged -= OnUsageChanged;
+        _orchestrator.ActivityLogged -= OnActivityLogged;
+    }
+}

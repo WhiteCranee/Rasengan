@@ -1,0 +1,718 @@
+using Rasengan.Core.Abstractions;
+using Rasengan.Core.Mistral;
+using Rasengan.Core.Models;
+using Rasengan.Core.Orchestration;
+using Xunit;
+
+namespace Rasengan.Tests;
+
+public sealed class CoordinateAndOrchestratorTests
+{
+    [Fact]
+    public void CoordinateMapper_HandlesMultiMonitorNegativeOffsetsAndMarkIds()
+    {
+        // Secondary monitor positioned to the left of primary
+        var leftMonitor = new MonitorBounds(1, @"\\.\DISPLAY2", -1920, 0, 1920, 1080, 1.25, false);
+        (int px, int py) = CoordinateMapper.NormalizedToPhysical(leftMonitor, 500, 500);
+        Assert.InRange(px, -962, -959);
+        Assert.InRange(py, 538, 541);
+
+        var el = new UiElementNode(7, "Search", "Edit", "searchBox", true, false, -1700, 100, 200, 40, 166, 111);
+        var snap = new UiSnapshot("Browser", "chrome", [el]);
+
+        (int rx, int ry, UiElementNode? matched) = CoordinateMapper.ResolveTarget(leftMonitor, snap, markId: 7, normX: 0, normY: 0);
+        Assert.NotNull(matched);
+        Assert.Equal(-1600, rx);
+        Assert.Equal(120, ry);
+    }
+
+    [Fact]
+    public async Task Orchestrator_ActMode_ExecutesMarkedClickAndCompletes()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Clicking Search now.",
+            [new AgentAction("c1", ActionKind.Click, MarkId: 1, Reason: "Open search")],
+            "tool_calls"));
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Search is open.",
+            [new AgentAction("d1", ActionKind.Done, Summary: "Search opened.")],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Open search");
+        await WaitUntilAsync(() => fx.Input.Clicks.Count == 1 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        Assert.Single(fx.Input.Clicks);
+        Assert.Equal((200, 120), (fx.Input.Clicks[0].X, fx.Input.Clicks[0].Y));
+        Assert.Single(fx.Overlay.Ripples);
+    }
+
+    [Fact]
+    public async Task Orchestrator_GuideMode_NeverClicksAndDrawsFallbackOverlayInstead()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Guide);
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Click the Search bar highlighted on your screen.",
+            [new AgentAction("c1", ActionKind.Click, MarkId: 1, Reason: "Click Search")],
+            "tool_calls"));
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Highlighted it for you.",
+            [new AgentAction("d1", ActionKind.Done, Summary: "Highlighted Search")],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Show me where Search is");
+        await WaitUntilAsync(() => fx.Orchestrator.CurrentPhase == AgentPhase.Idle && fx.Overlay.Annotations.Count > 0);
+
+        Assert.Empty(fx.Input.Clicks);
+        Assert.NotEmpty(fx.Overlay.Annotations);
+    }
+
+    [Fact]
+    public async Task Orchestrator_RiskyAction_PausesForApprovalAndRunsAfterVoiceYes()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act, requireApprovalForRiskyActions: true);
+        fx.Uia.Snapshot = new UiSnapshot(
+            "Files",
+            "explorer",
+            [new UiElementNode(1, "Delete permanently", "Button", "btnDel", true, false, 150, 100, 100, 40, 104, 111)]);
+
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Ready to delete.",
+            [new AgentAction("c1", ActionKind.Click, MarkId: 1, Reason: "Delete item")],
+            "tool_calls"));
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Deleted.",
+            [new AgentAction("d1", ActionKind.Done, Summary: "Deleted")],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Delete that file");
+        await WaitUntilAsync(() => fx.Orchestrator.CurrentPhase == AgentPhase.AwaitingApproval);
+
+        Assert.Empty(fx.Input.Clicks);
+        Assert.NotNull(fx.Orchestrator.PendingApproval);
+
+        // Simulate user saying "I approve."
+        await fx.Orchestrator.SubmitUserPromptAsync("I approve.");
+        await WaitUntilAsync(() => fx.Input.Clicks.Count == 1 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        Assert.Single(fx.Input.Clicks);
+    }
+
+    [Fact]
+    public async Task Orchestrator_SpeechStartedBargeIn_FlushesAudioImmediately()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Stt.SimulateSpeechStarted();
+        Assert.True(fx.Audio.FlushCount >= 1);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_SubscriptionOnlyCap_BlocksRequestsBeforeCallingApi()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act, localMonthlyTokenCap: 1000, initialMonthlyTokens: 1200);
+        AgentStatusUpdate? lastStatus = null;
+        fx.Orchestrator.StatusChanged += s => lastStatus = s;
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Click Chrome");
+
+        Assert.Equal(0, fx.Vision.CallCount);
+        Assert.NotNull(lastStatus);
+        Assert.Equal(AgentPhase.Error, lastStatus!.Phase);
+        Assert.True(lastStatus.IsSubscriptionQuotaError);
+    }
+
+    [Fact]
+    public async Task Orchestrator_Http402BillingError_HaltsAndSurfacesQuotaBanner()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Vision.ThrowNext = new MistralBillingException(
+            System.Net.HttpStatusCode.PaymentRequired,
+            "2303",
+            "API budget exhausted",
+            "Your included Mistral subscription API allowance is 100% used (code 2303).");
+
+        AgentStatusUpdate? quotaStatus = null;
+        fx.Orchestrator.StatusChanged += s =>
+        {
+            if (s.IsSubscriptionQuotaError) quotaStatus = s;
+        };
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Open Notepad");
+        await WaitUntilAsync(() => quotaStatus is not null);
+
+        Assert.Equal(AgentPhase.Error, quotaStatus!.Phase);
+        Assert.True(quotaStatus.IsSubscriptionQuotaError);
+        Assert.Contains("2303", quotaStatus.ErrorBanner);
+    }
+
+    [Fact]
+    public async Task Orchestrator_LocalFastPathVoiceCommand_ExecutesWithZeroApiCalls()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Stt.SimulateTranscriptCompleted("new tab");
+        await WaitUntilAsync(() => fx.Input.Hotkeys.Count == 1);
+
+        Assert.Equal(0, fx.Vision.CallCount);
+        Assert.Equal(["Ctrl", "T"], fx.Input.Hotkeys[0]);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_HonorsCleanBatchedDoneInOneTurn_AndDefersOnlyOnFailure()
+    {
+        // Clean batch: click + done executes in ONE single LLM round trip (zero extra round trip!)
+        var fxClean = new OrchestratorFixture(AgentMode.Act);
+        fxClean.Vision.EnqueueTurn(new MistralTurnResult(
+            "Clicking Search.",
+            [
+                new AgentAction("c1", ActionKind.Click, MarkId: 1, Reason: "Click Search"),
+                new AgentAction("d1", ActionKind.Done, Summary: "Clicked Search")
+            ],
+            "tool_calls"));
+
+        await fxClean.Orchestrator.SubmitUserPromptAsync("Click search");
+        await WaitUntilAsync(() => fxClean.Input.Clicks.Count == 1 && fxClean.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        Assert.Single(fxClean.Input.Clicks);
+        Assert.Equal(1, fxClean.Vision.CallCount);
+        await fxClean.Orchestrator.DisposeAsync();
+
+        // Failed/blocked batch in Guide mode: done is deferred so Rasengan inspects updated state cleanly
+        var fxBlocked = new OrchestratorFixture(AgentMode.Guide);
+        fxBlocked.Vision.EnqueueTurn(new MistralTurnResult(
+            "Clicking.",
+            [
+                new AgentAction("c1", ActionKind.Click, MarkId: 1, Reason: "Blocked click"),
+                new AgentAction("d1", ActionKind.Done, Summary: "Premature")
+            ],
+            "tool_calls"));
+        fxBlocked.Vision.EnqueueTurn(new MistralTurnResult(
+            "Highlighted instead.",
+            [new AgentAction("d2", ActionKind.Done, Summary: "Done")],
+            "tool_calls"));
+
+        await fxBlocked.Orchestrator.SubmitUserPromptAsync("Click search");
+        await WaitUntilAsync(() => fxBlocked.Vision.CallCount == 2 && fxBlocked.Orchestrator.CurrentPhase == AgentPhase.Idle);
+        Assert.Equal(2, fxBlocked.Vision.CallCount);
+        await fxBlocked.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_SkipsDuplicateImageAndUiListWhenScreenUnchanged()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Vision.EnqueueTurn(new MistralTurnResult("Hi!", [new AgentAction("d1", ActionKind.Done, Summary: "Hi")], "tool_calls"));
+        fx.Vision.EnqueueTurn(new MistralTurnResult("Still here!", [new AgentAction("d2", ActionKind.Done, Summary: "Still here")], "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("First check");
+        await WaitUntilAsync(() => fx.Vision.CallCount == 1 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Second check");
+        await WaitUntilAsync(() => fx.Vision.CallCount == 2 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        // Turn 2's latest user message should omit duplicate JPEG bytes and mark UI unchanged!
+        MistralMessage secondUser = fx.Vision.LastMessages!.Last(static m => m.Role == "user");
+        Assert.Null(secondUser.ImageJpeg);
+        Assert.Contains("UI unchanged", secondUser.Text);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_AutoHealsOnMistral3230HistoryError_WithoutSurfacingFailure()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Vision.ThrowNext = MistralApiException.FromResponse(
+            System.Net.HttpStatusCode.BadRequest,
+            "Bad Request",
+            """{"object":"error","message":"Not the same number of function calls and responses","type":"invalid_request_message_order","code":"3230"}""");
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "All good!",
+            [new AgentAction("d1", ActionKind.Done, Summary: "Recovered cleanly")],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("How are you?");
+        await WaitUntilAsync(() => fx.Vision.CallCount == 2 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        Assert.Equal(2, fx.Vision.CallCount);
+        Assert.Equal(AgentPhase.Idle, fx.Orchestrator.CurrentPhase);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public void Settings_DefaultsToWakeWordActivateAndNoProceedPrompts()
+    {
+        var defaults = new RasenganSettings();
+        Assert.Equal(VoiceActivationMode.WakeWordOnly, defaults.ActivationMode);
+        Assert.Equal("activate", defaults.WakePhrase);
+        Assert.False(defaults.HandsFreeVoiceEnabled);
+        Assert.False(defaults.RequireApprovalForRiskyActions);
+        Assert.True(defaults.ShowAgentCursor);
+        Assert.False(defaults.AnimateCursorGlide);
+    }
+
+    [Fact]
+    public async Task Orchestrator_DefaultSettings_ExecutesWithoutProceedPrompt()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Uia.Snapshot = new UiSnapshot(
+            "Files",
+            "explorer",
+            [new UiElementNode(1, "Delete permanently", "Button", "btnDel", true, false, 150, 100, 100, 40, 104, 111)]);
+
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Deleting now.",
+            [
+                new AgentAction("c1", ActionKind.Click, MarkId: 1, Reason: "Delete item"),
+                new AgentAction("d1", ActionKind.Done, Summary: "Deleted")
+            ],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Delete that file");
+        await WaitUntilAsync(() => fx.Input.Clicks.Count == 1 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        Assert.Single(fx.Input.Clicks);
+        Assert.Null(fx.Orchestrator.PendingApproval);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_RejectsClickWithoutCoordinatesOrMarkId_InsteadOfClickingScreenCenter()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Clicking.",
+            [new AgentAction("c1", ActionKind.Click, Reason: "Missing coords")],
+            "tool_calls"));
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Found the right button.",
+            [
+                new AgentAction("c2", ActionKind.Click, MarkId: 1, Reason: "Search"),
+                new AgentAction("d1", ActionKind.Done, Summary: "Clicked Search")
+            ],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Click search");
+        await WaitUntilAsync(() => fx.Input.Clicks.Count == 1 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        Assert.Single(fx.Input.Clicks);
+        Assert.Equal((200, 120), (fx.Input.Clicks[0].X, fx.Input.Clicks[0].Y));
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_IgnoresPunctuationOnlyTranscriptNoise()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        await fx.Orchestrator.InitializeVoiceModeAsync();
+
+        fx.Stt.SimulateTranscriptCompleted("...");
+        await Task.Delay(80);
+
+        Assert.Equal(0, fx.Vision.CallCount);
+        Assert.True(fx.Orchestrator.IsWakeWordArmed);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_WakeWordOnlyStandby_BlocksAllAudioAndScreenCaptureBeforeTrigger()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+
+        await fx.Orchestrator.InitializeVoiceModeAsync();
+
+        Assert.True(fx.WakeWord.IsListening);
+        Assert.Equal("activate", fx.WakeWord.LastStartedPhrase);
+        Assert.True(fx.Orchestrator.IsWakeWordArmed);
+        Assert.False(fx.Orchestrator.IsVoiceListening);
+        Assert.False(fx.Orchestrator.IsActivatedSession);
+        Assert.False(fx.Audio.IsCapturing);
+        Assert.False(fx.Stt.IsConnected);
+        Assert.Equal(0, fx.Screen.CaptureCount);
+
+        // Even if spurious mic frames or STT speech events fire pre-trigger, zero audio/screenshots are transmitted or captured
+        fx.Audio.SimulateMicrophoneChunk(new byte[1280], 0.35f);
+        fx.Stt.SimulateSpeechStarted();
+        await Task.Delay(80);
+
+        Assert.Equal(0, fx.Stt.SentAudioChunkCount);
+        Assert.Equal(0, fx.Screen.CaptureCount);
+        Assert.Equal(0, fx.Vision.CallCount);
+
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_LocalWakeWord_ActivatesListeningExecutesAndReturnsToStandby()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        var statuses = new List<AgentStatusUpdate>();
+        fx.Orchestrator.StatusChanged += s =>
+        {
+            lock (statuses) statuses.Add(s);
+        };
+
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Clicking Search.",
+            [
+                new AgentAction("c1", ActionKind.Click, MarkId: 1, Reason: "Open search"),
+                new AgentAction("d1", ActionKind.Done, Summary: "Search opened")
+            ],
+            "tool_calls"));
+
+        await fx.Orchestrator.InitializeVoiceModeAsync();
+        Assert.Equal(0, fx.Screen.CaptureCount);
+
+        // Trigger local offline wake phrase
+        fx.WakeWord.SimulateWakeWord("activate", 0.85f);
+        await WaitUntilAsync(() => fx.Orchestrator.IsVoiceListening && fx.Stt.IsConnected && fx.Audio.IsCapturing);
+
+        // Local detector stopped while live STT is active, and clear LISTENING status was emitted
+        Assert.False(fx.WakeWord.IsListening);
+        lock (statuses)
+        {
+            Assert.Contains(statuses, s => s.Phase == AgentPhase.Listening && s.IsVoiceListening && !s.IsPushToTalkActive);
+        }
+
+        // User speaks command after wake word
+        fx.Stt.SimulateTranscriptCompleted("Click search");
+        await WaitUntilAsync(() =>
+            fx.Input.Clicks.Count == 1 &&
+            fx.Orchestrator.CurrentPhase == AgentPhase.Idle &&
+            fx.Orchestrator.IsWakeWordArmed &&
+            !fx.Orchestrator.IsVoiceListening &&
+            !fx.Stt.IsConnected);
+
+        // Screen was captured only AFTER activation, and system cleanly returned to private local standby
+        Assert.True(fx.Screen.CaptureCount >= 1);
+        Assert.True(fx.WakeWord.IsListening);
+        Assert.False(fx.Audio.IsCapturing);
+        Assert.False(fx.Stt.IsConnected);
+
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_ManualPushToTalkHoldAndListenOnce_WorksAsFallbackAndReturnsToStandby()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        var statuses = new List<AgentStatusUpdate>();
+        fx.Orchestrator.StatusChanged += s =>
+        {
+            lock (statuses) statuses.Add(s);
+        };
+
+        await fx.Orchestrator.InitializeVoiceModeAsync();
+        Assert.True(fx.WakeWord.IsListening);
+
+        // 1. Hold-to-talk (Ctrl+Alt+Space)
+        await fx.Orchestrator.BeginPushToTalkAsync();
+        Assert.True(fx.Orchestrator.IsPushToTalkActive);
+        Assert.True(fx.Orchestrator.IsVoiceListening);
+        Assert.True(fx.Audio.IsCapturing);
+        Assert.True(fx.Stt.IsConnected);
+        Assert.False(fx.WakeWord.IsListening);
+
+        lock (statuses)
+        {
+            Assert.Contains(statuses, s => s.Phase == AgentPhase.Listening && s.IsVoiceListening && s.IsPushToTalkActive);
+        }
+
+        // Send a voice chunk while holding PTT -> transmitted to STT
+        fx.Audio.SimulateMicrophoneChunk(new byte[1280], 0.25f);
+        Assert.Equal(1, fx.Stt.SentAudioChunkCount);
+
+        // Release PTT and deliver local fast-path command "new tab"
+        Task endTask = fx.Orchestrator.EndPushToTalkAsync();
+        await WaitUntilAsync(() => fx.Stt.CommitCount == 1 && !fx.Audio.IsCapturing);
+        fx.Stt.SimulateTranscriptCompleted("new tab");
+        await endTask;
+
+        await WaitUntilAsync(() => fx.Input.Hotkeys.Count == 1 && fx.Orchestrator.IsWakeWordArmed && !fx.Stt.IsConnected);
+        Assert.Equal(["Ctrl", "T"], fx.Input.Hotkeys[0]);
+        Assert.True(fx.WakeWord.IsListening);
+        Assert.False(fx.Audio.IsCapturing);
+
+        // 2. Manual "Listen Once" fallback button (tray / Settings)
+        await fx.Orchestrator.TriggerManualListenOnceAsync();
+        Assert.True(fx.Orchestrator.IsVoiceListening);
+        Assert.False(fx.Orchestrator.IsPushToTalkActive);
+        Assert.True(fx.Stt.IsConnected);
+        Assert.False(fx.WakeWord.IsListening);
+
+        await fx.Orchestrator.ArmStandbyAsync();
+        Assert.True(fx.WakeWord.IsListening);
+        Assert.False(fx.Audio.IsCapturing);
+        Assert.False(fx.Stt.IsConnected);
+
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs = 4000)
+    {
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (predicate())
+            {
+                return;
+            }
+
+            await Task.Delay(20);
+        }
+
+        Assert.True(predicate(), "Timed out waiting for orchestrator condition.");
+    }
+
+    private sealed class OrchestratorFixture
+    {
+        public FakeScreenCapturer Screen { get; } = new();
+        public FakeUiaScanner Uia { get; } = new();
+        public FakeInputController Input { get; } = new();
+        public FakeOverlayPresenter Overlay { get; } = new();
+        public FakeAudioEngine Audio { get; } = new();
+        public FakeVisionClient Vision { get; } = new();
+        public FakeSttClient Stt { get; } = new();
+        public FakeTtsClient Tts { get; } = new();
+        public FakeWakeWordDetector WakeWord { get; } = new();
+        public RasenganOrchestrator Orchestrator { get; }
+
+        public OrchestratorFixture(
+            AgentMode mode,
+            long localMonthlyTokenCap = 0,
+            long initialMonthlyTokens = 0,
+            bool requireApprovalForRiskyActions = false)
+        {
+            var settingsStore = new InMemorySettingsStore(new RasenganSettings
+            {
+                Mode = mode,
+                VoiceOutputEnabled = false,
+                RequireApprovalForRiskyActions = requireApprovalForRiskyActions,
+                SubscriptionOnlyMode = true,
+                LocalMonthlyTokenCap = localMonthlyTokenCap
+            });
+            var secretStore = new InMemorySecretStore("test-mistral-key");
+            var usageStore = new InMemoryUsageStore(new UsageSnapshot
+            {
+                MonthlyTotalTokens = initialMonthlyTokens
+            });
+
+            Orchestrator = new RasenganOrchestrator(
+                Screen, Uia, Input, Overlay, Audio, Vision, Stt, Tts, secretStore, settingsStore, usageStore: usageStore, wakeWordDetector: WakeWord);
+        }
+    }
+
+    private sealed class FakeScreenCapturer : IScreenCapturer
+    {
+        private readonly MonitorBounds _mon = new(0, "PRIMARY", 0, 0, 1920, 1080, 1.0, true);
+        public int CaptureCount { get; private set; }
+        public IReadOnlyList<MonitorBounds> GetMonitors() => [_mon];
+        public ScreenFrame? CaptureFrame(int monitorIndex, int maxDimension, int jpegQuality, bool forceKeyframe = false, UiSnapshot? visualMarks = null)
+        {
+            CaptureCount++;
+            return new([0xFF, 0xD8, 0xFF, 0xD9], _mon, 1280, 720, DateTimeOffset.UtcNow, 12345UL, forceKeyframe);
+        }
+        public byte[]? CaptureCroppedRegion(int monitorIndex, int normX, int normY, int normWidth, int normHeight, int jpegQuality) =>
+            [0xFF, 0xD8, 0xFF, 0xD9];
+        public void Dispose() { }
+    }
+
+    private sealed class FakeUiaScanner : IUiAutomationScanner
+    {
+        public UiSnapshot Snapshot { get; set; } = new(
+            "Home",
+            "chrome",
+            [new UiElementNode(1, "Search", "Edit", "search", true, false, 150, 100, 100, 40, 104, 111)]);
+
+        public UiSnapshot ScanForegroundWindow(MonitorBounds monitor, int maxElements = 80) => Snapshot;
+    }
+
+    private sealed class FakeInputController : IInputController
+    {
+        public List<(int X, int Y, MouseButtonKind Button, int Count)> Clicks { get; } = new();
+        public List<IReadOnlyList<string>> Hotkeys { get; } = new();
+
+        public Task MoveMouseAsync(int physicalX, int physicalY, bool smoothGlide, CancellationToken ct) => Task.CompletedTask;
+        public Task ClickAsync(int physicalX, int physicalY, MouseButtonKind button, int clickCount, bool smoothGlide, CancellationToken ct)
+        {
+            Clicks.Add((physicalX, physicalY, button, clickCount));
+            return Task.CompletedTask;
+        }
+        public Task DragAsync(int startX, int startY, int endX, int endY, bool smoothGlide, CancellationToken ct) => Task.CompletedTask;
+        public Task TypeTextAsync(string text, CancellationToken ct) => Task.CompletedTask;
+        public Task PressHotkeyAsync(IReadOnlyList<string> keys, CancellationToken ct)
+        {
+            Hotkeys.Add(keys);
+            return Task.CompletedTask;
+        }
+        public Task ScrollAsync(int physicalX, int physicalY, int deltaX, int deltaY, CancellationToken ct) => Task.CompletedTask;
+        public bool FocusWindow(string query) => true;
+    }
+
+    private sealed class FakeOverlayPresenter : IOverlayPresenter
+    {
+        public List<(int X, int Y)> Ripples { get; } = new();
+        public List<OverlayAnnotation> Annotations { get; } = new();
+
+        public void SetActiveMonitor(MonitorBounds monitor) { }
+        public void SetCaptureExclusion(bool excludeFromCapture) { }
+        public void SetAuraState(AgentPhase phase, AgentMode mode, bool showAura) { }
+        public void SetAgentCursor(int physicalX, int physicalY, bool visible) { }
+        public void TriggerClickRipple(int physicalX, int physicalY, string accentHex = "#FF7000") => Ripples.Add((physicalX, physicalY));
+        public void AddOrUpdateAnnotation(OverlayAnnotation annotation) => Annotations.Add(annotation);
+        public void ClearAnnotations() => Annotations.Clear();
+    }
+
+    private sealed class FakeAudioEngine : IAudioEngine
+    {
+        public event Action<ReadOnlyMemory<byte>, float>? MicrophoneAudioReady;
+        public event Action<float>? PlaybackLevelChanged;
+        public bool IsCapturing { get; private set; }
+        public bool IsPlayingAudio => false;
+        public int FlushCount { get; private set; }
+
+        public void StartMicrophone() => IsCapturing = true;
+        public void StopMicrophone() => IsCapturing = false;
+        public void SimulateMicrophoneChunk(byte[] pcm, float rms) => MicrophoneAudioReady?.Invoke(pcm, rms);
+        public void EnqueuePlaybackPcm24k(ReadOnlySpan<byte> pcm24kMono16) => PlaybackLevelChanged?.Invoke(0.5f);
+        public void FlushPlaybackImmediately() => FlushCount++;
+        public void Dispose() { }
+    }
+
+    private sealed class FakeWakeWordDetector : IWakeWordDetector
+    {
+        public event Action<string, float>? WakeWordDetected;
+        public event Action<string>? StatusMessage;
+
+        public bool IsListening { get; private set; }
+        public bool IsAvailable => true;
+        public string? LastStartedPhrase { get; private set; }
+
+        public void Start(string wakePhrase)
+        {
+            LastStartedPhrase = wakePhrase;
+            IsListening = true;
+        }
+
+        public void Stop() => IsListening = false;
+
+        public void SimulateWakeWord(string matchedText, float confidence = 0.9f) =>
+            WakeWordDetected?.Invoke(matchedText, confidence);
+
+        public void Dispose()
+        {
+            IsListening = false;
+            _ = StatusMessage;
+        }
+    }
+
+    private sealed class FakeVisionClient : IMistralVisionClient
+    {
+        private readonly Queue<MistralTurnResult> _turns = new();
+        public int CallCount { get; private set; }
+        public Exception? ThrowNext { get; set; }
+        public IReadOnlyList<MistralMessage>? LastMessages { get; private set; }
+
+        public void EnqueueTurn(MistralTurnResult turn) => _turns.Enqueue(turn);
+
+        public Task<MistralTurnResult> StreamTurnAsync(
+            string apiKey,
+            string model,
+            AgentMode mode,
+            IReadOnlyList<MistralMessage> messages,
+            Action<string>? onTextDelta,
+            CancellationToken ct,
+            string? reasoningEffort = "low")
+        {
+            CallCount++;
+            LastMessages = messages;
+            if (ThrowNext is not null)
+            {
+                Exception ex = ThrowNext;
+                ThrowNext = null;
+                throw ex;
+            }
+
+            MistralTurnResult next = _turns.Count > 0
+                ? _turns.Dequeue()
+                : new MistralTurnResult("Done.", [new AgentAction("done_auto", ActionKind.Done, Summary: "Done")], "stop");
+            if (!string.IsNullOrEmpty(next.AssistantText))
+            {
+                onTextDelta?.Invoke(next.AssistantText);
+            }
+
+            return Task.FromResult(next);
+        }
+
+        public Task<ConnectionCheckResult> VerifyConnectionAsync(string apiKey, string requestedModel, CancellationToken ct) =>
+            Task.FromResult(new ConnectionCheckResult(true, "Connected", 50, true));
+    }
+
+    private sealed class FakeSttClient : IVoxtralSttClient
+    {
+        public event Action? SpeechStarted;
+        public event Action? SpeechStopped;
+        public event Action<string>? TranscriptDelta;
+        public event Action<string>? TranscriptCompleted;
+        public event Action<string>? ErrorOccurred;
+        public event Action? Disconnected;
+
+        public bool IsConnected { get; private set; }
+        public int SentAudioChunkCount { get; private set; }
+        public int CommitCount { get; private set; }
+        public void SimulateSpeechStarted() => SpeechStarted?.Invoke();
+        public void SimulateTranscriptCompleted(string text) => TranscriptCompleted?.Invoke(text);
+        public Task ConnectAsync(string apiKey, string model, int targetStreamingDelayMs, CancellationToken ct) { IsConnected = true; return Task.CompletedTask; }
+        public Task SendAudioChunkAsync(ReadOnlyMemory<byte> pcm16kMono16, CancellationToken ct) { SentAudioChunkCount++; return Task.CompletedTask; }
+        public Task CommitAudioAsync(CancellationToken ct) { CommitCount++; return Task.CompletedTask; }
+        public Task DisconnectAsync() { IsConnected = false; return Task.CompletedTask; }
+        public ValueTask DisposeAsync()
+        {
+            _ = SpeechStopped;
+            _ = TranscriptDelta;
+            _ = TranscriptCompleted;
+            _ = ErrorOccurred;
+            _ = Disconnected;
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class FakeTtsClient : IVoxtralTtsClient
+    {
+        public Task<IVoxtralTtsStreamSession> OpenStreamSessionAsync(string apiKey, string model, string voiceId, Action<ReadOnlyMemory<byte>> onPcm24kAudio, CancellationToken ct) =>
+            Task.FromResult<IVoxtralTtsStreamSession>(new DummyTtsSession());
+
+        public Task SpeakAsync(string apiKey, string model, string voiceId, string text, Action<ReadOnlyMemory<byte>> onPcm24kAudio, CancellationToken ct) =>
+            Task.CompletedTask;
+
+        private sealed class DummyTtsSession : IVoxtralTtsStreamSession
+        {
+            public Task AppendTextAsync(string textDelta, CancellationToken ct) => Task.CompletedTask;
+            public Task FlushAsync(CancellationToken ct) => Task.CompletedTask;
+            public Task CompleteAsync(CancellationToken ct) => Task.CompletedTask;
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class InMemorySecretStore(string key) : ISecretStore
+    {
+        private string? _key = key;
+        public string? LoadApiKey() => _key;
+        public void SaveApiKey(string apiKey) => _key = apiKey;
+        public void ClearApiKey() => _key = null;
+    }
+
+    private sealed class InMemorySettingsStore(RasenganSettings initial) : ISettingsStore
+    {
+        private RasenganSettings _settings = initial;
+        public RasenganSettings Load() => _settings.Clone();
+        public void Save(RasenganSettings settings) => _settings = settings.Clone();
+    }
+
+    private sealed class InMemoryUsageStore(UsageSnapshot initial) : IUsageStore
+    {
+        private UsageSnapshot _usage = initial;
+        public UsageSnapshot Load() => _usage.Clone();
+        public void Save(UsageSnapshot snapshot) => _usage = snapshot.Clone();
+    }
+}

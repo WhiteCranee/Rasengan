@@ -1,0 +1,248 @@
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Threading;
+using System.Windows;
+using System.Windows.Forms;
+using Rasengan.App.Views;
+using Rasengan.Core.Mistral;
+using Rasengan.Core.Models;
+using Rasengan.Core.Orchestration;
+using Rasengan.Windows.Accessibility;
+using Rasengan.Windows.Audio;
+using Rasengan.Windows.Capture;
+using Rasengan.Windows.Hooks;
+using Rasengan.Windows.Input;
+using Rasengan.Windows.Security;
+using Rasengan.Windows.Storage;
+using Application = System.Windows.Application;
+
+namespace Rasengan.App;
+
+public partial class App : Application
+{
+    private Mutex? _singleInstanceMutex;
+    private NotifyIcon? _trayIcon;
+    private Icon? _generatedIcon;
+    private GlobalOverrideHook? _globalHook;
+    private DxgiScreenCapturer? _screenCapturer;
+    private WasapiAudioEngine? _audioEngine;
+    private LocalWakeWordDetector? _wakeWordDetector;
+    private MistralVisionAgentClient? _visionClient;
+    private VoxtralRealtimeSttClient? _sttClient;
+    private VoxtralRealtimeTtsClient? _ttsClient;
+    private RasenganOrchestrator? _orchestrator;
+    private RollingFileLogger? _fileLogger;
+    private OverlayWindow? _overlayWindow;
+    private CommandBarWindow? _commandBarWindow;
+    private bool _exiting;
+
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+
+        _singleInstanceMutex = new Mutex(true, "Global\\Rasengan_SingleInstance_v1", out bool isFirst);
+        if (!isFirst)
+        {
+            Shutdown(0);
+            return;
+        }
+
+        _screenCapturer = new DxgiScreenCapturer();
+        var uiaScanner = new UiAutomationScanner();
+        var inputController = new Win32InputController();
+        _audioEngine = new WasapiAudioEngine();
+        _wakeWordDetector = new LocalWakeWordDetector();
+        var secretStore = new DpapiSecretStore();
+        var settingsStore = new JsonSettingsStore();
+        var usageStore = new JsonUsageStore();
+        _fileLogger = new RollingFileLogger();
+
+        _visionClient = new MistralVisionAgentClient();
+        _sttClient = new VoxtralRealtimeSttClient();
+        _ttsClient = new VoxtralRealtimeTtsClient();
+
+        _overlayWindow = new OverlayWindow();
+        _overlayWindow.Show();
+
+        // Bind Mistral's independent cursor directly to the GPU-composited overlay pointer
+        inputController.AgentCursorMoved += (x, y, visible) =>
+        {
+            if (_orchestrator?.CurrentSettings.ShowAgentCursor != false)
+            {
+                _overlayWindow?.SetAgentCursor(x, y, visible);
+            }
+        };
+
+        _orchestrator = new RasenganOrchestrator(
+            _screenCapturer,
+            uiaScanner,
+            inputController,
+            _overlayWindow,
+            _audioEngine,
+            _visionClient,
+            _sttClient,
+            _ttsClient,
+            secretStore,
+            settingsStore,
+            usageStore: usageStore,
+            wakeWordDetector: _wakeWordDetector);
+
+        _orchestrator.ActivityLogged += msg => _fileLogger?.Write(msg);
+        _fileLogger.Write("Rasengan started.");
+
+        DispatcherUnhandledException += (_, exArgs) =>
+        {
+            _fileLogger?.Write($"UI exception recovered: {exArgs.Exception.Message}");
+            exArgs.Handled = true;
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, exArgs) =>
+        {
+            if (exArgs.ExceptionObject is Exception ex)
+            {
+                _fileLogger?.Write($"Unhandled exception: {ex}");
+            }
+        };
+
+        _commandBarWindow = new CommandBarWindow(_orchestrator, secretStore, ExitApplication);
+        _commandBarWindow.Show();
+
+        // Live audio level feeds the Rasengan voice orb
+        _audioEngine.MicrophoneAudioReady += (_, rms) => _commandBarWindow?.UpdateAudioOrbLevel(rms);
+        _audioEngine.PlaybackLevelChanged += rms => _commandBarWindow?.UpdateAudioOrbLevel(rms);
+
+        // Dedicated global hotkey hook only (Ctrl+Alt+Space push-to-talk, Ctrl+Shift+Esc emergency stop, Ctrl+Shift+Space settings).
+        // Ordinary user mouse movement, clicks, and typing never pause or interrupt Rasengan.
+        _globalHook = new GlobalOverrideHook();
+        _globalHook.EmergencyStopRequested += () => _orchestrator?.EmergencyStop("Stopped (Ctrl+Shift+Esc)");
+        _globalHook.SummonHotkeyPressed += () => _commandBarWindow?.OpenSettingsPopover();
+        _globalHook.PushToTalkPressed += () => _ = _orchestrator?.BeginPushToTalkAsync();
+        _globalHook.PushToTalkReleased += () => _ = _orchestrator?.EndPushToTalkAsync();
+        _globalHook.Install();
+
+        _orchestrator.StatusChanged += status =>
+        {
+            if (_globalHook is not null)
+            {
+                _globalHook.IsAgentActing = status.Phase is AgentPhase.Acting or AgentPhase.Thinking;
+            }
+        };
+
+        SetupSystemTray();
+    }
+
+    private void SetupSystemTray()
+    {
+        _generatedIcon = CreateMistralTrayIcon();
+
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("Push-to-Talk (Listen Once)", null, (_, _) => _ = _orchestrator?.TriggerManualListenOnceAsync());
+        menu.Items.Add("Standby (Wake-Word Only)", null, (_, _) => _ = _orchestrator?.ArmStandbyAsync());
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Move Rasengan (Drag to Reposition)", null, (_, _) => _commandBarWindow?.EnableOneShotOrbMove());
+        menu.Items.Add("Re-center Rasengan (Top Center)", null, (_, _) => _commandBarWindow?.RecenterOrb());
+        menu.Items.Add("Quick Setup Guide (15s)…", null, (_, _) => _commandBarWindow?.OpenOnboardingGuide());
+        menu.Items.Add("Settings & Sub Usage…", null, (_, _) => _commandBarWindow?.OpenSettingsPopover());
+        menu.Items.Add(new ToolStripSeparator());
+        var obsToggle = new ToolStripMenuItem("Visible in OBS / Recordings")
+        {
+            CheckOnClick = true,
+            Checked = _orchestrator?.CurrentSettings.VisibleInObs ?? true
+        };
+        obsToggle.CheckedChanged += (_, _) => _commandBarWindow?.SetVisibleInObsFromTray(obsToggle.Checked);
+        menu.Items.Add(obsToggle);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Act Mode (Desktop Control)", null, (_, _) => _orchestrator?.SetMode(AgentMode.Act));
+        menu.Items.Add("Guide Mode (Overlay Only)", null, (_, _) => _orchestrator?.SetMode(AgentMode.Guide));
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Rasengan Classic Blue", null, (_, _) => _commandBarWindow?.ApplyThemeFromTray("RasenganBlue"));
+        menu.Items.Add("Kyuubi Flame", null, (_, _) => _commandBarWindow?.ApplyThemeFromTray("MistralFlame"));
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Emergency Stop (Ctrl+Shift+Esc)", null, (_, _) => _orchestrator?.EmergencyStop("Stopped from tray"));
+        menu.Items.Add("Quit Rasengan", null, (_, _) => ExitApplication());
+
+        _trayIcon = new NotifyIcon
+        {
+            Icon = _generatedIcon,
+            Text = "Rasengan — Wake: \"activate\" · Hold Ctrl+Alt+Space (PTT)",
+            Visible = true,
+            ContextMenuStrip = menu
+        };
+        _trayIcon.DoubleClick += (_, _) => _commandBarWindow?.OpenSettingsPopover();
+    }
+
+    private static Icon CreateMistralTrayIcon()
+    {
+        using var bmp = new Bitmap(32, 32);
+        using Graphics g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(Color.Transparent);
+
+        // Luminous Naruto Rasengan chakra blue tray icon with white swirl core
+        using var bgBrush = new LinearGradientBrush(
+            new Rectangle(2, 2, 28, 28),
+            Color.FromArgb(255, 130, 245, 255),
+            Color.FromArgb(255, 0, 92, 235),
+            45f);
+        g.FillEllipse(bgBrush, 2, 2, 28, 28);
+
+        using var coreBrush = new SolidBrush(Color.FromArgb(235, 240, 252, 255));
+        g.FillEllipse(coreBrush, 10, 10, 12, 12);
+
+        using var pen = new Pen(Color.White, 2.0f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        g.DrawArc(pen, 5, 5, 22, 22, 15, 140);
+        g.DrawArc(pen, 5, 5, 22, 22, 195, 140);
+
+        nint hIcon = bmp.GetHicon();
+        try
+        {
+            using Icon temp = Icon.FromHandle(hIcon);
+            return (Icon)temp.Clone();
+        }
+        finally
+        {
+            Rasengan.Windows.Native.Win32Interop.DestroyIcon(hIcon);
+        }
+    }
+
+    private void ExitApplication()
+    {
+        if (_exiting)
+        {
+            return;
+        }
+
+        _exiting = true;
+        Dispatcher.Invoke(() =>
+        {
+            _globalHook?.Dispose();
+            _commandBarWindow?.DetachEvents();
+
+            if (_trayIcon is not null)
+            {
+                _trayIcon.Visible = false;
+                _trayIcon.Dispose();
+                _trayIcon = null;
+            }
+
+            _generatedIcon?.Dispose();
+
+            if (_orchestrator is not null)
+            {
+                _orchestrator.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2));
+            }
+
+            _wakeWordDetector?.Dispose();
+            _audioEngine?.Dispose();
+            _screenCapturer?.Dispose();
+            _visionClient?.Dispose();
+            _ttsClient?.Dispose();
+            _sttClient?.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(1));
+
+            _overlayWindow?.Close();
+            _singleInstanceMutex?.ReleaseMutex();
+            _singleInstanceMutex?.Dispose();
+
+            Shutdown(0);
+        });
+    }
+}

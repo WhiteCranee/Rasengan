@@ -1,0 +1,138 @@
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Rasengan.Core.Abstractions;
+using Rasengan.Core.Mistral;
+using Rasengan.Core.Models;
+
+namespace Rasengan.Windows.Storage;
+
+public sealed class JsonSettingsStore : ISettingsStore
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private readonly string _filePath;
+
+    public JsonSettingsStore(string? directoryPath = null)
+    {
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string baseDir = directoryPath ?? Path.Combine(localAppData, "Rasengan");
+        Directory.CreateDirectory(baseDir);
+        _filePath = Path.Combine(baseDir, "settings.json");
+    }
+
+    public RasenganSettings Load()
+    {
+        try
+        {
+            if (File.Exists(_filePath))
+            {
+                string json = File.ReadAllText(_filePath);
+                RasenganSettings? loaded = JsonSerializer.Deserialize<RasenganSettings>(json, JsonOptions);
+                if (loaded is not null)
+                {
+                    bool dirty = false;
+                    string normalizedStt = VoxtralRealtimeSttClient.NormalizeSttModelId(loaded.SttModel);
+                    if (!string.Equals(loaded.SttModel, normalizedStt, StringComparison.Ordinal))
+                    {
+                        loaded.SttModel = normalizedStt;
+                        dirty = true;
+                    }
+
+                    // Upgrade legacy default voice to native Voxtral 3.1 responsive voice
+                    if (string.Equals(loaded.VoiceId, "en_paul_neutral", StringComparison.OrdinalIgnoreCase))
+                    {
+                        loaded.VoiceId = "voice_3150";
+                        dirty = true;
+                    }
+
+                    if (loaded.IdleMicDisconnectSeconds == 45)
+                    {
+                        loaded.IdleMicDisconnectSeconds = 90;
+                        dirty = true;
+                    }
+
+                    // Keep crisp, low-upload-size performance defaults
+                    if (loaded.TargetStreamingDelayMs == 320 || loaded.TargetStreamingDelayMs == 120)
+                    {
+                        loaded.TargetStreamingDelayMs = 160;
+                        dirty = true;
+                    }
+
+                    if (loaded.CaptureMaxDimension > 1024 || loaded.CaptureMaxDimension < 960)
+                    {
+                        loaded.CaptureMaxDimension = 1024;
+                        dirty = true;
+                    }
+
+                    if (loaded.JpegQuality > 68)
+                    {
+                        loaded.JpegQuality = 64;
+                        dirty = true;
+                    }
+
+                    if (string.Equals(loaded.VisionModel, "mistral-small-latest", StringComparison.OrdinalIgnoreCase))
+                    {
+                        loaded.VisionModel = "mistral-5-flash";
+                        dirty = true;
+                    }
+
+                    // Enforce wake-word-only default (continuous listening off unless explicitly configured)
+                    if (!json.Contains("\"ActivationMode\"", StringComparison.Ordinal))
+                    {
+                        loaded.ActivationMode = VoiceActivationMode.WakeWordOnly;
+                        loaded.HandsFreeVoiceEnabled = false;
+                        dirty = true;
+                    }
+
+                    // Schema v4 migration: switch default wake phrase to "activate", disable "Should I proceed?" approval pauses, enable instant dual-cursor speed
+                    bool hasSchemaKey = json.Contains("\"SettingsSchemaVersion\"", StringComparison.Ordinal);
+                    if (!hasSchemaKey || loaded.SettingsSchemaVersion < 4)
+                    {
+                        if (string.IsNullOrWhiteSpace(loaded.WakePhrase) ||
+                            string.Equals(loaded.WakePhrase.Trim(), "Ninjutsu, activate.", StringComparison.OrdinalIgnoreCase))
+                        {
+                            loaded.WakePhrase = "activate";
+                        }
+
+                        loaded.RequireApprovalForRiskyActions = false;
+                        loaded.AnimateCursorGlide = false;
+                        loaded.ShowAgentCursor = true;
+                        loaded.SettingsSchemaVersion = 4;
+                        dirty = true;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(loaded.WakePhrase))
+                    {
+                        loaded.WakePhrase = "activate";
+                        dirty = true;
+                    }
+
+                    if (dirty)
+                    {
+                        Save(loaded);
+                    }
+
+                    return loaded;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return new RasenganSettings();
+    }
+
+    public void Save(RasenganSettings settings)
+    {
+        string json = JsonSerializer.Serialize(settings, JsonOptions);
+        string tempPath = _filePath + ".tmp";
+        File.WriteAllText(tempPath, json);
+        File.Move(tempPath, _filePath, overwrite: true);
+    }
+}
