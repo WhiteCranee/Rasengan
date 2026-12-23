@@ -10,18 +10,15 @@ using Color = System.Windows.Media.Color;
 namespace Rasengan.App.Views;
 
 /// <summary>
-/// Ultra-minimal side-of-screen one-liner status strip (e.g., "I did it.", "Can't do that.", "What should I do?").
-/// Zero chat window, zero bubbles, 100% click-through, OBS-visible, and TopMost-protected.
+/// Clean big-font AI answer display floating on the left-middle side of the screen
+/// (e.g. "I did it.", "Can't do that.", "What should I do?").
+/// Zero chat window, zero "Listening"/"Thinking" noise, 100% click-through, OBS-visible, and TopMost-protected.
 /// </summary>
 public partial class SideStatusWindow : Window
 {
-    private static readonly SolidColorBrush DotCyan = Freeze(Color.FromRgb(56, 232, 255));
-    private static readonly SolidColorBrush DotGreen = Freeze(Color.FromRgb(52, 211, 153));
-    private static readonly SolidColorBrush DotRed = Freeze(Color.FromRgb(248, 113, 113));
-    private static readonly SolidColorBrush DotOrange = Freeze(Color.FromRgb(255, 152, 42));
-    private static readonly SolidColorBrush BorderCyan = Freeze(Color.FromArgb(95, 56, 232, 255));
-    private static readonly SolidColorBrush BorderRed = Freeze(Color.FromArgb(145, 239, 68, 68));
-    private static readonly SolidColorBrush BorderOrange = Freeze(Color.FromArgb(120, 255, 140, 26));
+    private static readonly SolidColorBrush BarCyan = Freeze(Color.FromRgb(56, 232, 255));
+    private static readonly SolidColorBrush BarRed = Freeze(Color.FromRgb(248, 113, 113));
+    private static readonly SolidColorBrush BarOrange = Freeze(Color.FromRgb(255, 152, 42));
 
     private static SolidColorBrush Freeze(Color c)
     {
@@ -44,9 +41,9 @@ public partial class SideStatusWindow : Window
             _hwnd = new WindowInteropHelper(this).Handle;
             Win32Interop.ApplyClickThroughAndCaptureExclusion(_hwnd, clickThrough: true, excludeFromCapture: _excludeFromCapture);
         };
-        SizeChanged += (_, _) => DockRightEdge();
+        SizeChanged += (_, _) => DockLeftMiddle();
 
-        _hideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4.5) };
+        _hideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6.0) };
         _hideTimer.Tick += (_, _) =>
         {
             _hideTimer.Stop();
@@ -57,7 +54,7 @@ public partial class SideStatusWindow : Window
     public void SetMonitor(MonitorBounds monitor)
     {
         _monitor = monitor;
-        Dispatcher.BeginInvoke(DockRightEdge);
+        Dispatcher.BeginInvoke(DockLeftMiddle);
     }
 
     public void SetCaptureExclusion(bool excludeFromCapture)
@@ -77,15 +74,15 @@ public partial class SideStatusWindow : Window
         AgentPhase phase,
         string orbTheme,
         bool persistent = false,
-        double durationSeconds = 4.5)
+        double durationSeconds = 6.0)
     {
         if (_closing)
         {
             return;
         }
 
-        string oneLine = ToCrispOneLiner(text);
-        if (string.IsNullOrEmpty(oneLine))
+        string clean = CleanAnswerLine(text);
+        if (string.IsNullOrEmpty(clean))
         {
             return;
         }
@@ -100,17 +97,11 @@ public partial class SideStatusWindow : Window
             bool isError = phase is AgentPhase.Error or AgentPhase.AwaitingApproval;
             bool isFlame = string.Equals(orbTheme, "MistralFlame", StringComparison.OrdinalIgnoreCase);
 
-            AccentDot.Fill = isError
-                ? DotRed
-                : phase == AgentPhase.Listening
-                    ? DotGreen
-                    : isFlame ? DotOrange : DotCyan;
+            AccentBar.Background = isError
+                ? BarRed
+                : isFlame ? BarOrange : BarCyan;
 
-            OneLinerRoot.BorderBrush = isError
-                ? BorderRed
-                : isFlame ? BorderOrange : BorderCyan;
-
-            LineText.Text = oneLine;
+            LineText.Text = clean;
 
             if (!IsVisible)
             {
@@ -124,15 +115,15 @@ public partial class SideStatusWindow : Window
             }
 
             UpdateLayout();
-            DockRightEdge();
+            DockLeftMiddle();
             Win32Interop.EnsureTopMostNoActivate(_hwnd, force: true);
 
-            OneLinerRoot.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(140)));
+            OneLinerRoot.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(160)));
 
             _hideTimer.Stop();
             if (!persistent)
             {
-                _hideTimer.Interval = TimeSpan.FromSeconds(Math.Clamp(durationSeconds, 1.5, 12.0));
+                _hideTimer.Interval = TimeSpan.FromSeconds(Math.Clamp(durationSeconds, 2.0, 12.0));
                 _hideTimer.Start();
             }
         });
@@ -168,7 +159,7 @@ public partial class SideStatusWindow : Window
 
     private void FadeOutAndHide()
     {
-        var anim = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(220));
+        var anim = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(260));
         anim.Completed += (_, _) =>
         {
             if (OneLinerRoot.Opacity <= 0.02 && IsVisible)
@@ -179,20 +170,19 @@ public partial class SideStatusWindow : Window
         OneLinerRoot.BeginAnimation(OpacityProperty, anim);
     }
 
-    private void DockRightEdge()
+    private void DockLeftMiddle()
     {
         double scale = Math.Max(0.5, _monitor.DpiScale);
         double monLeft = _monitor.Left / scale;
         double monTop = _monitor.Top / scale;
-        double monW = _monitor.Width / scale;
         double monH = _monitor.Height / scale;
 
-        double winW = ActualWidth > 0 ? ActualWidth : 180.0;
-        Left = monLeft + monW - winW - 22.0;
-        Top = monTop + Math.Max(88.0, monH * 0.16);
+        double winH = ActualHeight > 0 ? ActualHeight : 64.0;
+        Left = monLeft + 26.0;
+        Top = monTop + Math.Max(80.0, (monH - winH) * 0.45);
     }
 
-    private static string ToCrispOneLiner(string raw)
+    private static string CleanAnswerLine(string raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
         {
@@ -205,9 +195,9 @@ public partial class SideStatusWindow : Window
             single = single.Replace("  ", " ", StringComparison.Ordinal);
         }
 
-        if (single.Length > 64)
+        if (single.Length > 120)
         {
-            single = string.Concat(single.AsSpan(0, 61).TrimEnd(), "…");
+            single = string.Concat(single.AsSpan(0, 117).TrimEnd(), "…");
         }
 
         return single;

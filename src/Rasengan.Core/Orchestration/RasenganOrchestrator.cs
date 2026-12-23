@@ -2538,7 +2538,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         bool bypassUiCache = false)
     {
         int maxDim = _settings.SubscriptionOnlyMode
-            ? Math.Min(_settings.CaptureMaxDimension, 1280)
+            ? Math.Min(_settings.CaptureMaxDimension, 1024)
             : _settings.CaptureMaxDimension;
 
         var uiSw = Stopwatch.StartNew();

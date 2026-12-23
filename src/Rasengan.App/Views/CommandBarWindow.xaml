@@ -189,35 +189,7 @@
             </Border>
         </Grid>
 
-        <!-- Unmistakable Active Listening Indicator (sits cleanly inside transparent lower padding below the 76px sphere, never overlapping the orb) -->
-        <Border x:Name="ListeningIndicatorBadge"
-                Visibility="Collapsed"
-                HorizontalAlignment="Center"
-                Background="#EE05231B"
-                BorderBrush="#FF10B981"
-                BorderThickness="1.5"
-                CornerRadius="14"
-                Padding="13,5"
-                Margin="0,-24,0,6"
-                IsHitTestVisible="False">
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <Ellipse x:Name="ListeningPulseDot"
-                         Width="9"
-                         Height="9"
-                         Fill="#FF34D399"
-                         Margin="0,0,8,0"
-                         VerticalAlignment="Center" />
-                <TextBlock x:Name="ListeningIndicatorText"
-                           Text="LISTENING"
-                           Foreground="#FFECFDF5"
-                           FontFamily="Segoe UI Variable Display, Segoe UI"
-                           FontSize="11.5"
-                           FontWeight="Bold"
-                           VerticalAlignment="Center" />
-            </StackPanel>
-        </Border>
-
-        <!-- Zero chat window below orb: one-liner status prints cleanly at the side of the screen via SideStatusWindow -->
+        <!-- Pure floating Rasengan orb only (no green listening bar; orb shape-morphs when talking/thinking; big AI answer appears on left-middle screen!) -->
 
         <!-- Dismissible Error / Subscription Quota Card (only visible on error) -->
         <Border x:Name="ErrorBannerCard"

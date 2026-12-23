@@ -89,10 +89,10 @@ public sealed class JsonSettingsStore : ISettingsStore
                         dirty = true;
                     }
 
-                    // Schema v8 migration: silent by default (TTS OFF, toggleable anytime), sleek Short Chat HUD ON,
-                    // crisp 720p HD vision (1280px, Q76), higher step budget for multi-step screen tasks
+                    // Schema v9 migration: fast 1024px Q64 vision (~75KB) + 1px UIA snapping + zoom_region on demand,
+                    // silent TTS off by default, clean left-middle big one-liner answers
                     bool hasSchemaKey = json.Contains("\"SettingsSchemaVersion\"", StringComparison.Ordinal);
-                    if (!hasSchemaKey || loaded.SettingsSchemaVersion < 8)
+                    if (!hasSchemaKey || loaded.SettingsSchemaVersion < 9)
                     {
                         if (string.IsNullOrWhiteSpace(loaded.WakePhrase) ||
                             string.Equals(loaded.WakePhrase.Trim(), "Ninjutsu, activate.", StringComparison.OrdinalIgnoreCase))
@@ -120,28 +120,20 @@ public sealed class JsonSettingsStore : ISettingsStore
                             }
                         }
 
-                        if (!hasSchemaKey || loaded.SettingsSchemaVersion < 7)
+                        if (!hasSchemaKey || loaded.SettingsSchemaVersion < 8)
                         {
-                            if (loaded.CaptureMaxDimension < 1280)
+                            loaded.VoiceOutputEnabled = false;
+                            loaded.ShowShortChat = true;
+                            if (loaded.MaxStepsPerTurn < 24)
                             {
-                                loaded.CaptureMaxDimension = 1280;
-                            }
-
-                            if (loaded.JpegQuality < 76)
-                            {
-                                loaded.JpegQuality = 76;
+                                loaded.MaxStepsPerTurn = 24;
                             }
                         }
 
-                        // v8: disable TTS voice replies by default (toggleable in Settings & Tray) and enable Short Chat HUD
-                        loaded.VoiceOutputEnabled = false;
-                        loaded.ShowShortChat = true;
-                        if (loaded.MaxStepsPerTurn < 24)
-                        {
-                            loaded.MaxStepsPerTurn = 24;
-                        }
-
-                        loaded.SettingsSchemaVersion = 8;
+                        // v9: tight 1024px / Q64 (~75KB) vision payload cuts upload & prefill latency nearly in half
+                        loaded.CaptureMaxDimension = 1024;
+                        loaded.JpegQuality = 64;
+                        loaded.SettingsSchemaVersion = 9;
                         dirty = true;
                     }
 

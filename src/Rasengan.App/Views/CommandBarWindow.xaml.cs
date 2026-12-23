@@ -30,27 +30,12 @@ public partial class CommandBarWindow : Window
     private const string MistralApiKeysUrl = "https://console.mistral.ai/api-keys";
 
     // Frozen static brushes eliminate per-status GC allocations and memory creep
-    private static readonly SolidColorBrush BrushPttBg = FreezeBrush(Color.FromArgb(238, 36, 21, 5));
-    private static readonly SolidColorBrush BrushPttBorder = FreezeBrush(Color.FromRgb(245, 158, 11));
-    private static readonly SolidColorBrush BrushPttDot = FreezeBrush(Color.FromRgb(251, 191, 36));
-    private static readonly SolidColorBrush BrushListenBg = FreezeBrush(Color.FromArgb(238, 5, 35, 27));
-    private static readonly SolidColorBrush BrushListenBorder = FreezeBrush(Color.FromRgb(16, 185, 129));
-    private static readonly SolidColorBrush BrushListenDot = FreezeBrush(Color.FromRgb(52, 211, 153));
-
-    private static SolidColorBrush FreezeBrush(Color c)
-    {
-        var b = new SolidColorBrush(c);
-        b.Freeze();
-        return b;
-    }
-
     private readonly RasenganOrchestrator _orchestrator;
     private readonly ISecretStore _secretStore;
     private readonly Action _requestExit;
     private readonly StringBuilder _logBuilder = new();
     private readonly SideStatusWindow _sideStatusWindow;
     private readonly DispatcherTimer _topmostGuardTimer;
-    private bool _listeningPulseRunning;
     private bool _isSetupOrbExpanded;
     private bool _syncingWakeUi;
     private bool _isExiting;
@@ -617,7 +602,6 @@ public partial class CommandBarWindow : Window
         {
             string theme = _orchestrator.CurrentSettings.OrbTheme;
             RasenganOrb.SetVisualState(status.Phase, status.Mode, status.IsVoiceListening, theme);
-            UpdateListeningIndicator(status);
 
             if (!string.IsNullOrWhiteSpace(status.ErrorBanner))
             {
@@ -640,77 +624,9 @@ public partial class CommandBarWindow : Window
                 }
             }
 
-            // Show ONLY crisp active work/final one-liners on the side of the screen (skip noisy standby/listening text!)
-            bool isNoisyStandby = status.Headline.StartsWith("Listening", StringComparison.OrdinalIgnoreCase) ||
-                                  status.Headline.StartsWith("Standby", StringComparison.OrdinalIgnoreCase) ||
-                                  status.Headline.StartsWith("PUSH-TO-TALK", StringComparison.OrdinalIgnoreCase) ||
-                                  status.Headline.StartsWith("Observing", StringComparison.OrdinalIgnoreCase);
-
-            if (!isNoisyStandby && !string.IsNullOrWhiteSpace(status.Headline))
-            {
-                bool activeWork = status.Phase is AgentPhase.Thinking or AgentPhase.Acting or AgentPhase.AwaitingApproval;
-                ShowSideOneLiner(status.Headline, status.Phase, persistent: activeWork, durationSeconds: 4.5);
-            }
+            // Do NOT show "Listening", "Thinking…", or step status pills — the Rasengan orb itself
+            // morphs shape while talking/thinking, and left-middle text displays ONLY real AI answers!
         });
-    }
-
-    private void UpdateListeningIndicator(AgentStatusUpdate status)
-    {
-        bool showIndicator = status.IsVoiceListening || status.Phase == AgentPhase.Listening;
-        if (!showIndicator)
-        {
-            if (ListeningIndicatorBadge.Visibility != Visibility.Collapsed)
-            {
-                ListeningIndicatorBadge.Visibility = Visibility.Collapsed;
-            }
-
-            if (_listeningPulseRunning)
-            {
-                ListeningPulseDot.BeginAnimation(OpacityProperty, null);
-                ListeningPulseDot.Opacity = 1.0;
-                _listeningPulseRunning = false;
-            }
-
-            return;
-        }
-
-        if (status.IsPushToTalkActive)
-        {
-            ListeningIndicatorText.Text = "PUSH-TO-TALK · RELEASE TO SEND";
-            ListeningIndicatorBadge.Background = BrushPttBg;
-            ListeningIndicatorBadge.BorderBrush = BrushPttBorder;
-            ListeningPulseDot.Fill = BrushPttDot;
-        }
-        else if (_orchestrator.CurrentSettings.ActivationMode == VoiceActivationMode.Continuous)
-        {
-            ListeningIndicatorText.Text = "LISTENING (CONTINUOUS)";
-            ListeningIndicatorBadge.Background = BrushListenBg;
-            ListeningIndicatorBadge.BorderBrush = BrushListenBorder;
-            ListeningPulseDot.Fill = BrushListenDot;
-        }
-        else
-        {
-            ListeningIndicatorText.Text = status.IsVoiceListening ? "LISTENING — SPEAK NOW" : "ACTIVATING MIC…";
-            ListeningIndicatorBadge.Background = BrushListenBg;
-            ListeningIndicatorBadge.BorderBrush = BrushListenBorder;
-            ListeningPulseDot.Fill = BrushListenDot;
-        }
-
-        if (ListeningIndicatorBadge.Visibility != Visibility.Visible)
-        {
-            ListeningIndicatorBadge.Visibility = Visibility.Visible;
-        }
-
-        if (!_listeningPulseRunning)
-        {
-            var pulse = new DoubleAnimation(1.0, 0.25, TimeSpan.FromMilliseconds(520))
-            {
-                AutoReverse = true,
-                RepeatBehavior = RepeatBehavior.Forever
-            };
-            ListeningPulseDot.BeginAnimation(OpacityProperty, pulse);
-            _listeningPulseRunning = true;
-        }
     }
 
     private void OnChatMessagePosted(ChatMessageItem item)

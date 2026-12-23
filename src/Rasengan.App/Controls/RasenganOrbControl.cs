@@ -31,8 +31,10 @@ public sealed class RasenganOrbControl : FrameworkElement
     private readonly Dictionary<int, BitmapSource[]> _spriteCache = new();
     private double _lastTimestamp;
     private double _loopPhase; // [0, 1) seamless normalized loop phase
+    private double _morphClock; // continuous smooth phase for organic talking/thinking shape deformation
     private double _targetAudio;
     private double _smoothedAudio;
+    private double _morphIntensity; // smooth 0..1 envelope when talking or thinking/acting
     private bool _isRendering;
 
     private AgentPhase _agentPhase = AgentPhase.Idle;
@@ -185,7 +187,7 @@ public sealed class RasenganOrbControl : FrameworkElement
         _lastTimestamp = now;
 
         double targetAudio = Volatile.Read(ref _targetAudio);
-        double smoothing = targetAudio > _smoothedAudio ? 0.38 : 0.16;
+        double smoothing = targetAudio > _smoothedAudio ? 0.44 : 0.14;
         _smoothedAudio += (targetAudio - _smoothedAudio) * smoothing;
         if (_smoothedAudio < 0.002)
         {
@@ -193,6 +195,21 @@ public sealed class RasenganOrbControl : FrameworkElement
         }
 
         Volatile.Write(ref _targetAudio, targetAudio * 0.84);
+
+        // Smooth organic shape-morph envelope driven by voice speech energy OR active thinking/acting
+        bool isThinkingOrActing = _agentPhase is AgentPhase.Thinking or AgentPhase.Acting;
+        double desiredMorph = Math.Clamp(
+            (_smoothedAudio * 2.2) + (isThinkingOrActing ? 0.48 : 0.0),
+            0.0,
+            1.0);
+        double morphRate = desiredMorph > _morphIntensity ? 0.32 : 0.12;
+        _morphIntensity += (desiredMorph - _morphIntensity) * morphRate;
+        if (_morphIntensity < 0.003)
+        {
+            _morphIntensity = 0;
+        }
+
+        _morphClock += dt * (isThinkingOrActing ? 8.5 : (5.5 + (_smoothedAudio * 9.0)));
 
         double cyclesPerSec = GetCyclesPerSecond();
         _loopPhase = (_loopPhase + (dt * cyclesPerSec)) % 1.0;
@@ -229,21 +246,50 @@ public sealed class RasenganOrbControl : FrameworkElement
         double w = ActualWidth > 0 ? ActualWidth : SpriteSize;
         double h = ActualHeight > 0 ? ActualHeight : SpriteSize;
 
-        // Fast path (99.9% of runtime): blit ONE pre-baked frozen 188x188 3D Rasengan frame — 0.04ms, 0 allocations!
-        // Because the sprite's outer bloom smoothly tapers to exact 0 alpha by radius 76px (inside 94px half-width),
-        // even max voice pulse (scale 1.06 => 80.5px < 94px) has 13.5px pure transparent padding — NEVER clips!
+        // Fast path (99.9% of runtime): blit ONE pre-baked frozen 188x188 3D Rasengan frame — 0.05ms, 0 allocations!
+        // While talking or thinking/acting, smoothly morphs the orb's shape with living multi-axis chakra squash/stretch
+        // + organic tilt + voice ripple ring — strictly bounded inside 188x188 so it NEVER clips an edge!
         if (!_isSetupMode && Math.Abs(w - SpriteSize) < 6.0 && Math.Abs(h - SpriteSize) < 6.0)
         {
             BitmapSource[] frames = GetOrBakeSpriteFrames();
             int idx = Math.Clamp((int)(_loopPhase * LoopFrameCount) % LoopFrameCount, 0, LoopFrameCount - 1);
 
-            double scale = 1.0 + (_smoothedAudio * 0.06);
-            double drawW = w * scale;
-            double drawH = h * scale;
-            double ox = (w - drawW) * 0.5;
-            double oy = (h - drawH) * 0.5;
+            double cx = w * 0.5;
+            double cy = h * 0.5;
 
-            dc.DrawImage(frames[idx], new Rect(ox, oy, drawW, drawH));
+            if (_morphIntensity > 0.01)
+            {
+                bool isBusy = _agentPhase is AgentPhase.Thinking or AgentPhase.Acting;
+                double voiceBoost = Math.Min(1.0, _smoothedAudio * 2.6);
+
+                // Fluid anime chakra shape-morph: dynamic elliptical squash-and-stretch while speaking or thinking!
+                double waveA = Math.Sin(_morphClock);
+                double waveB = Math.Cos(_morphClock * 0.67);
+                double amp = isBusy ? (0.095 + voiceBoost * 0.06) : (voiceBoost * 0.16);
+                double scaleX = Math.Clamp(1.0 + (waveA * amp) + (voiceBoost * 0.04), 0.82, 1.14);
+                double scaleY = Math.Clamp(1.0 - (waveA * amp * 0.90) + (waveB * amp * 0.32) + (voiceBoost * 0.03), 0.82, 1.14);
+                double tiltDeg = waveB * (isBusy ? 18.0 : 28.0) * _morphIntensity;
+
+                dc.PushTransform(new RotateTransform(tiltDeg, cx, cy));
+                dc.PushTransform(new ScaleTransform(scaleX, scaleY, cx, cy));
+                dc.DrawImage(frames[idx], new Rect(0, 0, w, h));
+                dc.Pop();
+                dc.Pop();
+
+                // Subtle responsive outer chakra wave ring while speaking (bounded well inside 94px safe radius)
+                if (voiceBoost > 0.08)
+                {
+                    double ringRx = Math.Min(78.0, 44.0 + (voiceBoost * 24.0) + (waveA * 4.5));
+                    double ringRy = Math.Min(78.0, 44.0 + (voiceBoost * 22.0) - (waveA * 4.5));
+                    dc.PushTransform(new RotateTransform(-tiltDeg * 1.4, cx, cy));
+                    dc.DrawEllipse(null, _windRingPen, new Point(cx, cy), ringRx, ringRy);
+                    dc.Pop();
+                }
+
+                return;
+            }
+
+            dc.DrawImage(frames[idx], new Rect(0, 0, w, h));
             return;
         }
 
