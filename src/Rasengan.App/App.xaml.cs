@@ -32,6 +32,8 @@ public partial class App : Application
     private ToolStripMenuItem? _wakeWordTrayItem;
     private ToolStripMenuItem? _pttOnlyTrayItem;
     private ToolStripMenuItem? _continuousTrayItem;
+    private ToolStripMenuItem? _ttsTrayToggle;
+    private ToolStripMenuItem? _shortChatTrayToggle;
     private ToolStripMenuItem? _obsTrayToggle;
     private Icon? _generatedIcon;
     private GlobalOverrideHook? _globalHook;
@@ -136,6 +138,7 @@ public partial class App : Application
         _globalHook = new GlobalOverrideHook();
         _globalHook.EmergencyStopRequested += () => _orchestrator?.EmergencyStop("Stopped (Ctrl+Shift+Esc)");
         _globalHook.SummonHotkeyPressed += () => _commandBarWindow?.OpenSettingsPopover();
+        _globalHook.ChatInputHotkeyPressed += () => _commandBarWindow?.OpenQuickChatInput();
         _globalHook.PushToTalkPressed += () => _ = _orchestrator?.BeginPushToTalkAsync();
         _globalHook.PushToTalkReleased += () => _ = _orchestrator?.EndPushToTalkAsync();
         _globalHook.Install();
@@ -158,6 +161,7 @@ public partial class App : Application
         _generatedIcon = CreateMistralTrayIcon();
 
         var menu = new ContextMenuStrip();
+        menu.Items.Add("Type in Short Chat (Ctrl+Alt+C)", null, (_, _) => _commandBarWindow?.OpenQuickChatInput());
         menu.Items.Add("Push-to-Talk Now (Listen Once)", null, (_, _) => _ = _orchestrator?.TriggerManualListenOnceAsync());
         menu.Items.Add(new ToolStripSeparator());
 
@@ -201,6 +205,22 @@ public partial class App : Application
         menu.Items.Add("Quick Setup Guide (15s)…", null, (_, _) => _commandBarWindow?.OpenOnboardingGuide());
         menu.Items.Add("Settings & Sub Usage…", null, (_, _) => _commandBarWindow?.OpenSettingsPopover());
         menu.Items.Add(new ToolStripSeparator());
+        _shortChatTrayToggle = new ToolStripMenuItem("Show Short Chat HUD")
+        {
+            CheckOnClick = true,
+            Checked = _orchestrator?.CurrentSettings.ShowShortChat ?? true
+        };
+        _shortChatTrayToggle.Click += (_, _) => _commandBarWindow?.SetShowShortChatFromTray(_shortChatTrayToggle.Checked);
+        menu.Items.Add(_shortChatTrayToggle);
+
+        _ttsTrayToggle = new ToolStripMenuItem("Spoken Voice Replies (TTS)")
+        {
+            CheckOnClick = true,
+            Checked = _orchestrator?.CurrentSettings.VoiceOutputEnabled ?? false
+        };
+        _ttsTrayToggle.Click += (_, _) => _commandBarWindow?.SetVoiceOutputFromTray(_ttsTrayToggle.Checked);
+        menu.Items.Add(_ttsTrayToggle);
+
         _obsTrayToggle = new ToolStripMenuItem("Visible in OBS / Recordings")
         {
             CheckOnClick = true,
@@ -241,6 +261,16 @@ public partial class App : Application
             if (_continuousTrayItem is not null)
             {
                 _continuousTrayItem.Checked = s.ActivationMode == VoiceActivationMode.Continuous;
+            }
+
+            if (_shortChatTrayToggle is not null)
+            {
+                _shortChatTrayToggle.Checked = s.ShowShortChat;
+            }
+
+            if (_ttsTrayToggle is not null)
+            {
+                _ttsTrayToggle.Checked = s.VoiceOutputEnabled;
             }
 
             if (_obsTrayToggle is not null)

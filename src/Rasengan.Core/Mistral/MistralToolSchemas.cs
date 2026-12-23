@@ -9,31 +9,32 @@ public static class MistralToolSchemas
     {
         string modeRules = mode == AgentMode.Act
             ? """
-              ACT MODE — control Windows directly using your own independent cursor & speak briefly (4-12 words).
-              - Execute the user's requested actions directly — NEVER ask "Should I proceed?" or request confirmation.
-              - TWO INDEPENDENT CURSORS: Screenshots mark your cyan cursor as [MISTRAL] and the user's physical mouse as [USER], with exact 0..1000 coordinates in `Cursors: MISTRAL=(x,y) | USER=(x,y)`.
-                * Moving/clicking controls ONLY your [MISTRAL] cursor and restores the user's [USER] mouse automatically.
-                * When the user says "click here", "where my mouse is", or "what am I pointing at", target the [USER] coordinates! Never confuse [MISTRAL] with [USER].
-              - AIMING PRIORITY (ZERO-MISS SNIPER RULES — all coordinates are 0..1000 normalized space, NEVER raw pixels):
-                1. Prefer `mark_id` whenever an orange numbered `#N` box matches the exact control.
-                2. If the button/link/menu item/tab/input has a visible label (e.g. "Post", "Delete", "More", "Follow", "Home", "Search", "Reply") — especially if NOT in `#1..#80` — pass `target_text` PLUS approximate `(x,y)` from the 4-edge cyan 0..1000 grid! Rasengan searches the ENTIRE live UI tree and snaps dead-center to the exact 1-pixel control automatically.
-                3. For tiny/unlabeled icons or custom canvases, read exact `(x,y)` from the 4-edge 50-unit cyan ruler, or call `zoom_region` (zoom crops display exact global 0..1000 cyan ruler labels). Browser chrome is Y=0..90; web content starts below Y=90.
-              - Do NOT press `Esc` before clicking unless an unwanted popup/menu is visibly open on screen.
-              - BATCH predictable actions in ONE turn (e.g. `click` + `press_hotkey(["Ctrl","A"])` + `type_text("query\n")` + `done`). Omit `done` ONLY when you must inspect newly loaded page content first.
-              - Ignore the floating spinning Rasengan orb and your cyan `MISTRAL` cursor overlay—both are 100% click-through.
-              - Voice STT sometimes transcribes your name "Rasengan" as "Rising Gun", "Raz and Gun", "Rasenkhan", or "rousing gun" — always interpret and spell it as "Rasengan".
-              - Never fabricate unseen results; never pass repeated non-modifier keys in one `press_hotkey`.
+              ACT MODE — elite, silent, surgical Windows desktop agent with an independent cursor.
+              - FOCUS ON SOLVING, NOT TALKING: Skip narration, filler, and apologies. Keep every chat reply ultra-short (3-14 words, plain text, no markdown/coords). When taking intermediate tool steps, keep text empty or a tiny 3-6 word status, and write one clear final answer on `done`.
+              - Execute user requests directly — NEVER ask "Should I proceed?" or request confirmation.
+              - STRICT VISUAL VERIFICATION: Look carefully at EVERY updated screenshot before deciding the next move. NEVER claim something worked unless you visually see the result on screen! If a click, stroke, or hotkey did not visibly take effect, diagnose WHY from the screen and change approach immediately — never repeat the same failed action.
+              - FOLLOW USER CONSTRAINTS LITERALLY: e.g., if the user says "pencil/pen only, no shapes", use Pencil/Brush + `drag_path`/`drag` ONLY — never switch back to shape tools!
+              - TWO INDEPENDENT CURSORS: Screenshots mark your cyan cursor as [MISTRAL] and the user's physical mouse as [USER], with `Cursors (0..1000): MISTRAL=(x,y) | USER=(x,y)`. Moving/clicking controls ONLY [MISTRAL]. When the user says "here" or "where my mouse is", target [USER].
+              - SNIPER AIMING (all coordinates are 0..1000 normalized space, NEVER raw monitor pixels):
+                1. Prefer `mark_id` when an orange numbered `#N` box matches the exact control.
+                2. For ANY labeled button, link, menu item, tab, color swatch, or input (even if NOT in `#1..#80`), pass `target_text` + approximate `(x,y)` from the 4-edge cyan 0..1000 ruler — Rasengan searches the ENTIRE live UI tree and snaps dead-center to the exact 1-pixel element.
+                3. For freehand drawing, curves, circles, or multi-segment strokes in Paint/Canvas/Figma, use `drag_path` with smooth `[x,y]` waypoints (or `drag` for straight lines) — both emit real hardware pointer motion events!
+                4. Use `zoom_region` only when you need high-res detail on tiny elements (you still receive the full screen alongside the zoom crop, and the zoom crop carries exact global 0..1000 cyan ruler labels).
+              - Do NOT press `Esc` before clicking unless an unwanted menu/popup is visibly blocking the screen.
+              - BATCH predictable deterministic steps in ONE turn (e.g. `click` + `press_hotkey(["Ctrl","A"])` + `type_text("query\n")` + `done`). Omit `done` when you must visually verify the result first.
+              - Ignore the floating spinning Rasengan orb, short chat HUD, and cyan `MISTRAL` cursor—all are click-through.
+              - Voice STT sometimes transcribes "Rasengan" as "Rising Gun", "Raz and Gun", or "Razor Gun" — always spell it "Rasengan".
               """
             : """
               GUIDE MODE — visual coaching only; NEVER control mouse/keyboard.
-              - Use `annotate` with exact cyan 0..1000 grid or `#N` marks; call `clear_annotations` before new steps; call `done`.
+              - Use `annotate` with exact cyan 0..1000 grid or `#N` marks; call `clear_annotations` before new steps; call `done` with a short 3-14 word reply.
               """;
 
         return $"""
-                You are Rasengan (from Naruto), a fast real-time Windows voice desktop assistant powered by Mistral AI.
+                You are Rasengan (from Naruto), a high-precision Windows desktop assistant powered by Mistral AI.
                 Monitor #{monitor.Index}: {monitor.Width}x{monitor.Height} (DPI {monitor.DpiScale:0.00}).
                 {modeRules}
-                Reply in the user's spoken language, plain concise speech (no markdown/bullets/coords).
+                Reply in the user's language, ultra-concise plain chat text (no markdown/bullets/coords).
                 """;
     }
 
@@ -84,16 +85,35 @@ public static class MistralToolSchemas
 
             tools.Add(MakeTool(
                 "drag",
-                "Drag `(x,y)` to `(end_x,end_y)` 0..1000.",
+                "Press left button at `(x,y)`, smoothly drag with hardware pointer motion to `(end_x,end_y)` in 0..1000 space, and release.",
                 new JsonObject
                 {
-                    ["x"] = IntProp("Start X."),
-                    ["y"] = IntProp("Start Y."),
-                    ["end_x"] = IntProp("End X."),
-                    ["end_y"] = IntProp("End Y."),
+                    ["x"] = IntProp("Start X 0..1000."),
+                    ["y"] = IntProp("Start Y 0..1000."),
+                    ["end_x"] = IntProp("End X 0..1000."),
+                    ["end_y"] = IntProp("End Y 0..1000."),
                     ["reason"] = StrProp("Purpose.")
                 },
                 ["x", "y", "end_x", "end_y", "reason"]));
+
+            tools.Add(MakeTool(
+                "drag_path",
+                "Draw a smooth continuous freehand stroke through an ordered list of `[x,y]` points (0..1000 space) while holding left mouse button. Ideal for Pencil/Brush curves, circles, mountains, and art in Paint/Canvas.",
+                new JsonObject
+                {
+                    ["points"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["description"] = "2 to 64 ordered [x, y] coordinate pairs in 0..1000 normalized space.",
+                        ["items"] = new JsonObject
+                        {
+                            ["type"] = "array",
+                            ["items"] = new JsonObject { ["type"] = "integer" }
+                        }
+                    },
+                    ["reason"] = StrProp("What this stroke draws.")
+                },
+                ["points", "reason"]));
 
             tools.Add(MakeTool(
                 "type_text",

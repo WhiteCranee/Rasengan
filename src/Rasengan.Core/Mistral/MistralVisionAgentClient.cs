@@ -207,12 +207,41 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
         var msgArray = new JsonArray();
         attachedImageBytes = 0;
 
-        // Keep ONLY the single latest JPEG image attached (halves upload size & vision prefill tokens!).
-        int totalImages = sanitized.Count(static m => m.ImageJpeg is { Length: > 0 });
-        int imageOrdinal = 0;
-
-        foreach (MistralMessage msg in sanitized)
+        // Smart image retention:
+        // - Normally keep ONLY the latest full-screen image (low upload & prefill tokens).
+        // - When the latest image is a "Zoom crop", keep BOTH the latest full-screen image AND the zoom crop
+        //   so Mistral NEVER goes blind to the global desktop while zooming!
+        int lastImageIdx = -1;
+        int lastFullScreenIdx = -1;
+        for (int idx = 0; idx < sanitized.Count; idx++)
         {
+            MistralMessage m = sanitized[idx];
+            if (m.ImageJpeg is { Length: > 0 })
+            {
+                lastImageIdx = idx;
+                if (!string.Equals(m.ImageCaption, "Zoom crop", StringComparison.OrdinalIgnoreCase))
+                {
+                    lastFullScreenIdx = idx;
+                }
+            }
+        }
+
+        // Track the last 2 user message indices so we compact verbose historical "Marks:\n#1..." lists on older turns
+        // (saves ~4,000-6,000 stale junk tokens per turn and keeps Mistral's attention razor-sharp!)
+        var userIndices = new List<int>();
+        for (int idx = 0; idx < sanitized.Count; idx++)
+        {
+            if (sanitized[idx].Role == "user")
+            {
+                userIndices.Add(idx);
+            }
+        }
+
+        int freshUserCutoff = userIndices.Count >= 2 ? userIndices[^2] : 0;
+
+        for (int idx = 0; idx < sanitized.Count; idx++)
+        {
+            MistralMessage msg = sanitized[idx];
             var obj = new JsonObject
             {
                 ["role"] = msg.Role
@@ -250,19 +279,25 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
             }
             else if (msg.ImageJpeg is { Length: > 0 })
             {
-                imageOrdinal++;
-                bool keepImage = imageOrdinal == totalImages;
+                bool keepImage = idx == lastImageIdx ||
+                                 (lastImageIdx >= 0 &&
+                                  string.Equals(sanitized[lastImageIdx].ImageCaption, "Zoom crop", StringComparison.OrdinalIgnoreCase) &&
+                                  idx == lastFullScreenIdx);
+
+                string textForPayload = idx < freshUserCutoff
+                    ? CompactHistoricalUserObservation(msg.Text)
+                    : (msg.Text ?? string.Empty);
 
                 if (keepImage)
                 {
                     attachedImageBytes += msg.ImageJpeg.Length;
                     var parts = new JsonArray();
-                    if (!string.IsNullOrWhiteSpace(msg.Text))
+                    if (!string.IsNullOrWhiteSpace(textForPayload))
                     {
                         parts.Add(new JsonObject
                         {
                             ["type"] = "text",
-                            ["text"] = msg.Text
+                            ["text"] = textForPayload
                         });
                     }
 
@@ -279,15 +314,18 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
                 }
                 else
                 {
-                    string fallbackText = string.IsNullOrWhiteSpace(msg.Text)
+                    string fallbackText = string.IsNullOrWhiteSpace(textForPayload)
                         ? (msg.ImageCaption ?? "[Prev frame]")
-                        : msg.Text;
+                        : textForPayload;
                     obj["content"] = fallbackText;
                 }
             }
             else
             {
-                obj["content"] = msg.Text ?? string.Empty;
+                string contentText = msg.Role == "user" && idx < freshUserCutoff
+                    ? CompactHistoricalUserObservation(msg.Text)
+                    : (msg.Text ?? string.Empty);
+                obj["content"] = contentText;
             }
 
             msgArray.Add(obj);
@@ -299,7 +337,7 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
             ["messages"] = msgArray,
             ["tools"] = MistralToolSchemas.BuildTools(mode),
             ["tool_choice"] = "auto",
-            ["max_tokens"] = 2048,
+            ["max_tokens"] = 4096,
             ["stream"] = stream
         };
 
@@ -344,6 +382,16 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
 
             // Drop stray orphan tool messages
             if (msg.Role == "tool")
+            {
+                i++;
+                continue;
+            }
+
+            // Drop stray empty assistant messages (e.g. if a reasoning model exhausted output tokens before emitting text/tool calls)
+            // Prevents Mistral HTTP 400 code 3240 ("Assistant message must have either content or tool_calls, but not none").
+            if (msg.Role == "assistant" &&
+                string.IsNullOrWhiteSpace(msg.Text) &&
+                msg.ToolCalls is not { Count: > 0 })
             {
                 i++;
                 continue;
@@ -622,6 +670,7 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
             "right_click" => ActionKind.RightClick,
             "move" => ActionKind.Move,
             "drag" => ActionKind.Drag,
+            "drag_path" => ActionKind.DragPath,
             "type_text" => ActionKind.TypeText,
             "press_hotkey" => ActionKind.PressHotkey,
             "scroll" => ActionKind.Scroll,
@@ -686,6 +735,38 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
                 };
             }
 
+            List<(int X, int Y)>? pathPoints = null;
+            if (root.TryGetProperty("points", out JsonElement ptsEl) && ptsEl.ValueKind == JsonValueKind.Array)
+            {
+                pathPoints = new List<(int X, int Y)>();
+                foreach (JsonElement ptEl in ptsEl.EnumerateArray())
+                {
+                    if (ptEl.ValueKind == JsonValueKind.Array && ptEl.GetArrayLength() >= 2)
+                    {
+                        int? px = ReadNumericElement(ptEl[0]);
+                        int? py = ReadNumericElement(ptEl[1]);
+                        if (px.HasValue && py.HasValue)
+                        {
+                            pathPoints.Add((Math.Clamp(px.Value, 0, 1000), Math.Clamp(py.Value, 0, 1000)));
+                        }
+                    }
+                    else if (ptEl.ValueKind == JsonValueKind.Object)
+                    {
+                        int? px = ReadInt(ptEl, "x");
+                        int? py = ReadInt(ptEl, "y");
+                        if (px.HasValue && py.HasValue)
+                        {
+                            pathPoints.Add((Math.Clamp(px.Value, 0, 1000), Math.Clamp(py.Value, 0, 1000)));
+                        }
+                    }
+
+                    if (pathPoints.Count >= 64)
+                    {
+                        break;
+                    }
+                }
+            }
+
             return new AgentAction(
                 ToolCallId: toolCallId,
                 Kind: kind.Value,
@@ -708,7 +789,8 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
                 AccentHex: ReadString(root, "accent_hex"),
                 Summary: ReadString(root, "summary"),
                 Reason: ReadString(root, "reason"),
-                TargetText: ReadString(root, "target_text"));
+                TargetText: ReadString(root, "target_text"),
+                PathPoints: pathPoints);
         }
     }
 
@@ -719,6 +801,7 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
         ActionKind.RightClick => "right_click",
         ActionKind.Move => "move",
         ActionKind.Drag => "drag",
+        ActionKind.DragPath => "drag_path",
         ActionKind.TypeText => "type_text",
         ActionKind.PressHotkey => "press_hotkey",
         ActionKind.Scroll => "scroll",
@@ -759,7 +842,52 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
         if (action.Summary is not null) obj["summary"] = action.Summary;
         if (action.Reason is not null) obj["reason"] = action.Reason;
         if (action.TargetText is not null) obj["target_text"] = action.TargetText;
+        if (action.PathPoints is { Count: > 0 })
+        {
+            var pts = new JsonArray();
+            foreach ((int x, int y) in action.PathPoints)
+            {
+                pts.Add(new JsonArray(x, y));
+            }
+
+            obj["points"] = pts;
+        }
+
         return obj.ToJsonString();
+    }
+
+    private static string CompactHistoricalUserObservation(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return string.Empty;
+        }
+
+        int marksIdx = text.IndexOf("\nMarks:", StringComparison.Ordinal);
+        if (marksIdx < 0)
+        {
+            marksIdx = text.IndexOf("\r\nMarks:", StringComparison.Ordinal);
+        }
+
+        return marksIdx > 0
+            ? string.Concat(text.AsSpan(0, marksIdx), "\n[Old UI marks omitted]")
+            : text;
+    }
+
+    private static int? ReadNumericElement(JsonElement el)
+    {
+        if (el.ValueKind == JsonValueKind.Number)
+        {
+            if (el.TryGetInt32(out int v)) return v;
+            if (el.TryGetDouble(out double d)) return (int)Math.Round(d);
+        }
+
+        if (el.ValueKind == JsonValueKind.String && double.TryParse(el.GetString(), out double parsed))
+        {
+            return (int)Math.Round(parsed);
+        }
+
+        return null;
     }
 
     /// <summary>

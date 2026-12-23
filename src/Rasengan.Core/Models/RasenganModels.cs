@@ -40,6 +40,7 @@ public enum ActionKind
     RightClick,
     Move,
     Drag,
+    DragPath,
     TypeText,
     PressHotkey,
     Scroll,
@@ -205,7 +206,13 @@ public sealed record AgentAction(
     string? AccentHex = null,
     string? Summary = null,
     string? Reason = null,
-    string? TargetText = null);
+    string? TargetText = null,
+    IReadOnlyList<(int X, int Y)>? PathPoints = null);
+
+public sealed record ChatMessageItem(
+    string Role,
+    string Text,
+    DateTimeOffset TimestampUtc);
 
 public sealed record RiskAssessment(
     RiskLevel Level,
@@ -277,16 +284,17 @@ public sealed class RasenganSettings
     public AgentMode Mode { get; set; } = AgentMode.Act;
     public VoiceActivationMode ActivationMode { get; set; } = VoiceActivationMode.WakeWordOnly;
     public string WakePhrase { get; set; } = "activate";
-    public int SettingsSchemaVersion { get; set; } = 7;
+    public int SettingsSchemaVersion { get; set; } = 8;
     public bool SubscriptionOnlyMode { get; set; } = true;
     public long LocalMonthlyTokenCap { get; set; } = 0; // 0 = enforce server-side Mistral subscription cap (HTTP 402) only
     public int IdleMicDisconnectSeconds { get; set; } = 12;
     public bool HeadphonesFullDuplex { get; set; } = false;
-    public bool VoiceOutputEnabled { get; set; } = true;
+    public bool VoiceOutputEnabled { get; set; } = false; // Silent by default (no TTS sent back); toggle ON anytime
+    public bool ShowShortChat { get; set; } = true;
     public bool HandsFreeVoiceEnabled { get; set; } = false; // Continuous listening DISABLED by default
     public int TargetStreamingDelayMs { get; set; } = 160;
     public int MonitorIndex { get; set; } = 0;
-    public int MaxStepsPerTurn { get; set; } = 14;
+    public int MaxStepsPerTurn { get; set; } = 24;
     public bool RequireApprovalForRiskyActions { get; set; } = false;
     public int CaptureMaxDimension { get; set; } = 1280;
     public int JpegQuality { get; set; } = 76;
@@ -337,6 +345,7 @@ public sealed class RasenganSettings
         IdleMicDisconnectSeconds = IdleMicDisconnectSeconds,
         HeadphonesFullDuplex = HeadphonesFullDuplex,
         VoiceOutputEnabled = VoiceOutputEnabled,
+        ShowShortChat = ShowShortChat,
         HandsFreeVoiceEnabled = HandsFreeVoiceEnabled,
         TargetStreamingDelayMs = TargetStreamingDelayMs,
         MonitorIndex = MonitorIndex,

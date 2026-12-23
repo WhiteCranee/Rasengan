@@ -341,6 +341,98 @@ public sealed class CoordinateAndOrchestratorTests
     }
 
     [Fact]
+    public void MistralClient_EnsureBalancedToolHistory_DropsEmptyAssistantMessagePreventing3240()
+    {
+        var raw = new List<MistralMessage>
+        {
+            new("system", "sys"),
+            new("user", "Paint a sun"),
+            new("assistant", "   ", ToolCalls: null),
+            new("user", "Keep painting")
+        };
+
+        List<MistralMessage> balanced = MistralVisionAgentClient.EnsureBalancedToolHistory(raw);
+        Assert.DoesNotContain(balanced, static m => m.Role == "assistant");
+        Assert.Equal(2, balanced.Count);
+        Assert.Contains("Keep painting", balanced[1].Text);
+    }
+
+    [Fact]
+    public void MistralClient_BuildPayload_KeepsFullScreenAlongsideZoomCropAndCompactsOldMarks()
+    {
+        byte[] fakeFull = [0xFF, 0xD8, 0x01, 0xFF, 0xD9];
+        byte[] fakeZoom = [0xFF, 0xD8, 0x02, 0xFF, 0xD9];
+
+        var msgs = new List<MistralMessage>
+        {
+            new("system", "sys"),
+            new("user", "User: Start\nWin: \"Paint\"\nMarks:\n#1 Button \"Pencil\" 100,100\n#2 Button \"Fill\" 150,100", fakeFull, "Screen (Paint)"),
+            new("assistant", "Checking", ToolCalls: [new AgentAction("z1", ActionKind.ZoomRegion, X: 200, Y: 200, Width: 200, Height: 200, Reason: "Inspect")]),
+            new("tool", "{\"ok\":true}", ToolCallId: "z1", ToolName: "zoom_region"),
+            new("user", "Zoomed crop", fakeZoom, "Zoom crop"),
+            new("assistant", "Got it"),
+            new("user", "Next step", fakeFull, "Step 2 (Paint)"),
+            new("assistant", "Zooming again", ToolCalls: [new AgentAction("z2", ActionKind.ZoomRegion, X: 300, Y: 300, Width: 150, Height: 150, Reason: "Inspect 2")]),
+            new("tool", "{\"ok\":true}", ToolCallId: "z2", ToolName: "zoom_region"),
+            new("user", "Zoomed crop 2", fakeZoom, "Zoom crop")
+        };
+
+        var payload = MistralVisionAgentClient.BuildChatRequestPayload("mistral-5-flash", AgentMode.Act, msgs, stream: true, "low", out int imgBytes);
+        string json = payload.ToJsonString();
+
+        // Both the latest full-screen image AND the latest zoom crop stay attached!
+        Assert.Equal(fakeFull.Length + fakeZoom.Length, imgBytes);
+        Assert.Equal(4096, payload["max_tokens"]!.GetValue<int>());
+        // Stale historical UIA marks on the oldest turn are compacted out!
+        Assert.Contains("[Old UI marks omitted]", json);
+        Assert.DoesNotContain("#1 Button \\\"Pencil\\\"", json);
+    }
+
+    [Fact]
+    public async Task Orchestrator_SilentByDefault_NeverCallsTtsAndEmitsShortChatMessages()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        var chatLog = new List<ChatMessageItem>();
+        fx.Orchestrator.ChatMessagePosted += m => chatLog.Add(m);
+
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "Clicked Search.",
+            [
+                new AgentAction("c1", ActionKind.Click, MarkId: 1, Reason: "Click Search"),
+                new AgentAction("d1", ActionKind.Done, Summary: "Search opened.")
+            ],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Open search");
+        await WaitUntilAsync(() => fx.Orchestrator.CurrentPhase == AgentPhase.Idle && chatLog.Count >= 2);
+
+        Assert.Equal(0, fx.Tts.TotalCalls);
+        Assert.Contains(chatLog, static c => c.Role == "user" && c.Text == "Open search");
+        Assert.Contains(chatLog, static c => c.Role == "assistant" && c.Text == "Search opened.");
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_DragPath_ExecutesMultiPointFreehandStroke()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [
+                new AgentAction("p1", ActionKind.DragPath, Reason: "Draw curve", PathPoints: [(200, 300), (300, 250), (400, 300)]),
+                new AgentAction("d1", ActionKind.Done, Summary: "Drew curve.")
+            ],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Draw a curved arc");
+        await WaitUntilAsync(() => fx.Input.DragPaths.Count == 1 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        Assert.Single(fx.Input.DragPaths);
+        Assert.Equal(3, fx.Input.DragPaths[0].Count);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
     public async Task Orchestrator_AutoHealsOnMistral3230HistoryError_WithoutSurfacingFailure()
     {
         var fx = new OrchestratorFixture(AgentMode.Act);
@@ -730,6 +822,7 @@ public sealed class CoordinateAndOrchestratorTests
     {
         public List<(int X, int Y, MouseButtonKind Button, int Count)> Clicks { get; } = new();
         public List<IReadOnlyList<string>> Hotkeys { get; } = new();
+        public List<IReadOnlyList<(int X, int Y)>> DragPaths { get; } = new();
         public (int X, int Y)? AgentCursorPos { get; set; }
         public (int X, int Y)? UserCursorPos { get; set; } = (384, 216);
 
@@ -744,6 +837,11 @@ public sealed class CoordinateAndOrchestratorTests
             return Task.CompletedTask;
         }
         public Task DragAsync(int startX, int startY, int endX, int endY, bool smoothGlide, CancellationToken ct) => Task.CompletedTask;
+        public Task DragPathAsync(IReadOnlyList<(int X, int Y)> physicalPoints, CancellationToken ct)
+        {
+            DragPaths.Add(physicalPoints);
+            return Task.CompletedTask;
+        }
         public Task TypeTextAsync(string text, CancellationToken ct) => Task.CompletedTask;
         public Task PressHotkeyAsync(IReadOnlyList<string> keys, CancellationToken ct)
         {
@@ -884,11 +982,19 @@ public sealed class CoordinateAndOrchestratorTests
 
     private sealed class FakeTtsClient : IVoxtralTtsClient
     {
-        public Task<IVoxtralTtsStreamSession> OpenStreamSessionAsync(string apiKey, string model, string voiceId, Action<ReadOnlyMemory<byte>> onPcm24kAudio, CancellationToken ct) =>
-            Task.FromResult<IVoxtralTtsStreamSession>(new DummyTtsSession());
+        public int TotalCalls { get; private set; }
 
-        public Task SpeakAsync(string apiKey, string model, string voiceId, string text, Action<ReadOnlyMemory<byte>> onPcm24kAudio, CancellationToken ct) =>
-            Task.CompletedTask;
+        public Task<IVoxtralTtsStreamSession> OpenStreamSessionAsync(string apiKey, string model, string voiceId, Action<ReadOnlyMemory<byte>> onPcm24kAudio, CancellationToken ct)
+        {
+            TotalCalls++;
+            return Task.FromResult<IVoxtralTtsStreamSession>(new DummyTtsSession());
+        }
+
+        public Task SpeakAsync(string apiKey, string model, string voiceId, string text, Action<ReadOnlyMemory<byte>> onPcm24kAudio, CancellationToken ct)
+        {
+            TotalCalls++;
+            return Task.CompletedTask;
+        }
 
         private sealed class DummyTtsSession : IVoxtralTtsStreamSession
         {

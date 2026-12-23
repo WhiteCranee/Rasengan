@@ -71,6 +71,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
     public event Action<ApprovalRequest?>? ApprovalChanged;
     public event Action<UsageSnapshot>? UsageChanged;
     public event Action<string>? ActivityLogged;
+    public event Action<ChatMessageItem>? ChatMessagePosted;
 
     public RasenganSettings CurrentSettings => _settings.Clone();
     public UsageSnapshot CurrentUsage => _usage.Clone();
@@ -467,6 +468,12 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
             _overlay.SetAgentCursor(parkX, parkY, true);
         }
         _overlay.SetAuraState(_phase, _settings.Mode, _settings.ShowScreenAura);
+
+        if (!updated.VoiceOutputEnabled)
+        {
+            InterruptSpeechOutputOnly();
+            _ = DisposePrewarmedTtsAsync();
+        }
 
         if (previousMode != _settings.ActivationMode ||
             !string.Equals(previousPhrase, _settings.WakePhrase, StringComparison.OrdinalIgnoreCase))
@@ -1131,13 +1138,15 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
 
         try
         {
+            ChatMessagePosted?.Invoke(new ChatMessageItem("user", userPrompt, DateTimeOffset.UtcNow));
+
             _activeMonitor = ResolveMonitor(_settings.MonitorIndex);
             _overlay.SetActiveMonitor(_activeMonitor);
             SetPhase(AgentPhase.Thinking, "Observing your screen…");
 
             EnsureSystemMessage(_settings.Mode, _activeMonitor);
 
-            // Reuse <0ms hot-cached frame/UI if fresh (<900ms); skip resending identical image/UI bytes!
+            // Reuse <0ms hot-cached frame/UI if fresh (<350ms); skip resending identical image/UI bytes!
             (ScreenFrame? frame, UiSnapshot snapshot, long uiMs, long capMs, bool uiReused) = GetHotOrFreshContext();
 
             byte[]? initialImage = SelectImageToSend(frame, zoomedCropJpeg: null, out bool initialImgSent);
@@ -1158,10 +1167,10 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
             }
 
             int maxSteps = _settings.SubscriptionOnlyMode
-                ? Math.Clamp(_settings.MaxStepsPerTurn, 1, 14)
+                ? Math.Clamp(_settings.MaxStepsPerTurn, 1, 24)
                 : Math.Clamp(_settings.MaxStepsPerTurn, 1, 40);
 
-            string reasoningEffort = _settings.SubscriptionOnlyMode ? "low" : _settings.ReasoningEffort;
+            string reasoningEffort = string.IsNullOrWhiteSpace(_settings.ReasoningEffort) ? "low" : _settings.ReasoningEffort;
             long stepUiMs = uiMs;
             long stepCapMs = capMs;
             bool stepUiReused = uiReused;
@@ -1265,6 +1274,15 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                     RecordTokenUsage(turn.Usage);
                 }
 
+                // NEVER append an empty assistant turn into _history (prevents Mistral HTTP 400 code 3240 if thinking hit max_tokens!)
+                bool isEmptyAssistantTurn = string.IsNullOrWhiteSpace(turn.AssistantText) && turn.ToolCalls.Count == 0;
+                if (isEmptyAssistantTurn)
+                {
+                    LogStepPerformance(step, stepUiMs, stepUiReused, stepCapMs, stepImgSent, execMs: 0, turn);
+                    ActivityLogged?.Invoke("Recovered empty reasoning turn cleanly (prevented HTTP 400 code 3240).");
+                    break;
+                }
+
                 lock (_stateLock)
                 {
                     _history.Add(new MistralMessage(
@@ -1276,6 +1294,10 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 if (!string.IsNullOrWhiteSpace(turn.AssistantText))
                 {
                     ActivityLogged?.Invoke($"Rasengan: {turn.AssistantText}");
+                    if (turn.ToolCalls.Count == 0 || !turn.ToolCalls.Any(static t => t.Kind == ActionKind.Done))
+                    {
+                        ChatMessagePosted?.Invoke(new ChatMessageItem("assistant", turn.AssistantText, DateTimeOffset.UtcNow));
+                    }
                 }
 
                 if (turn.ToolCalls.Count == 0)
@@ -1288,6 +1310,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 bool completed = false;
                 byte[]? zoomedCropJpeg = null;
                 string? zoomedCaption = null;
+                AgentAction? lastZoomAction = null;
                 bool didMutatingAction = false;
                 bool didNavigationOrEnter = false;
                 bool anyActionFailed = false;
@@ -1311,13 +1334,15 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                             continue;
                         }
 
-                        string summary = action.Summary ?? turn.AssistantText;
-                        if (!string.IsNullOrWhiteSpace(summary) &&
-                            string.IsNullOrWhiteSpace(turn.AssistantText) &&
-                            _settings.VoiceOutputEnabled)
+                        string summary = !string.IsNullOrWhiteSpace(action.Summary) ? action.Summary! : turn.AssistantText;
+                        if (!string.IsNullOrWhiteSpace(summary))
                         {
                             _assistantSpeech = summary;
-                            SpeakStandalone(apiKey, summary, ct);
+                            ChatMessagePosted?.Invoke(new ChatMessageItem("assistant", summary, DateTimeOffset.UtcNow));
+                            if (string.IsNullOrWhiteSpace(turn.AssistantText) && _settings.VoiceOutputEnabled)
+                            {
+                                SpeakStandalone(apiKey, summary, ct);
+                            }
                         }
 
                         AppendToolResult(action, new JsonObject { ["ok"] = true, ["status"] = "completed" });
@@ -1363,12 +1388,13 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                     {
                         zoomedCropJpeg = cropBytes;
                         zoomedCaption = cropCaption;
+                        lastZoomAction = action;
                     }
 
                     if (mutated)
                     {
                         didMutatingAction = true;
-                        if (action.Kind is ActionKind.Click or ActionKind.DoubleClick or ActionKind.FocusWindow ||
+                        if (action.Kind is ActionKind.Click or ActionKind.DoubleClick or ActionKind.Drag or ActionKind.DragPath or ActionKind.FocusWindow ||
                             (action.Kind == ActionKind.PressHotkey &&
                              action.Keys is not null &&
                              action.Keys.Any(static k => k.Equals("Enter", StringComparison.OrdinalIgnoreCase) || k.Equals("Return", StringComparison.OrdinalIgnoreCase))))
@@ -1392,8 +1418,9 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                     break;
                 }
 
-                // Only recapture screen & UI when a desktop mutation occurred or a zoom crop wasn't already produced!
-                if (zoomedCropJpeg is not null)
+                // Pure zoom_region (no desktop mutation): append the zoomed crop directly while MistralVisionAgentClient
+                // automatically keeps the latest full-screen frame attached alongside it!
+                if (zoomedCropJpeg is not null && !didMutatingAction)
                 {
                     stepUiMs = 0;
                     stepCapMs = 0;
@@ -1424,6 +1451,23 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                     await Task.Delay(didNavigationOrEnter ? 240 : 65, ct).ConfigureAwait(false);
                     (frame, snapshot, stepUiMs, stepCapMs) = CaptureContextWithTiming(forceKeyframe: false, bypassUiCache: true);
                     stepUiReused = false;
+
+                    // If the same turn BOTH mutated the screen AND zoomed, recapture the zoom crop AFTER repaint
+                    // so Mistral sees the actual post-action full screen AND post-action zoomed crop!
+                    if (lastZoomAction is not null)
+                    {
+                        int znx = lastZoomAction.X ?? 250;
+                        int zny = lastZoomAction.Y ?? 250;
+                        int znw = Math.Clamp(lastZoomAction.Width ?? 300, 40, 800);
+                        int znh = Math.Clamp(lastZoomAction.Height ?? 300, 40, 800);
+                        zoomedCropJpeg = _screen.CaptureCroppedRegion(
+                            _activeMonitor.Index,
+                            znx,
+                            zny,
+                            znw,
+                            znh,
+                            Math.Min(92, _settings.JpegQuality + 12));
+                    }
                 }
                 else
                 {
@@ -1445,6 +1489,16 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                         Text: nextCaption,
                         ImageJpeg: nextImage,
                         ImageCaption: $"Step {step + 1} ({snapshot.ActiveWindowTitle})"));
+
+                    if (zoomedCropJpeg is { Length: > 0 })
+                    {
+                        _history.Add(new MistralMessage(
+                            Role: "user",
+                            Text: zoomedCaption ?? "Post-action zoomed region crop.",
+                            ImageJpeg: zoomedCropJpeg,
+                            ImageCaption: "Zoom crop"));
+                    }
+
                     PruneHistoryLocked();
                 }
             }
@@ -1668,7 +1722,44 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 if (_settings.ShowAgentCursor) _overlay.SetAgentCursor(px, py, true);
                 await _input.DragAsync(px, py, ex, ey, _settings.AnimateCursorGlide, ct).ConfigureAwait(false);
                 if (_settings.ShowAgentCursor) _overlay.SetAgentCursor(ex, ey, true);
+                ActivityLogged?.Invoke($"Drag: ({resolvedNormX},{resolvedNormY}) -> ({endNormX},{endNormY})");
                 return (new JsonObject { ["ok"] = true, ["from"] = $"{resolvedNormX},{resolvedNormY}", ["to"] = $"{endNormX},{endNormY}" }, null, null, true);
+            }
+
+            case ActionKind.DragPath:
+            {
+                IReadOnlyList<(int X, int Y)>? normPts = action.PathPoints;
+                if (normPts is null || normPts.Count < 2)
+                {
+                    return (
+                        new JsonObject { ["ok"] = false, ["reason"] = "drag_path requires at least 2 [x,y] points in 0..1000 space." },
+                        null,
+                        null,
+                        false);
+                }
+
+                var physPts = new List<(int X, int Y)>(normPts.Count);
+                for (int i = 0; i < normPts.Count; i++)
+                {
+                    physPts.Add(CoordinateMapper.NormalizedToPhysical(_activeMonitor, normPts[i].X, normPts[i].Y));
+                }
+
+                SetPhase(AgentPhase.Acting, action.Reason ?? $"Drawing stroke ({normPts.Count} pts)");
+                if (_settings.ShowAgentCursor) _overlay.SetAgentCursor(physPts[0].X, physPts[0].Y, true);
+                await _input.DragPathAsync(physPts, ct).ConfigureAwait(false);
+                if (_settings.ShowAgentCursor) _overlay.SetAgentCursor(physPts[^1].X, physPts[^1].Y, true);
+                ActivityLogged?.Invoke($"DragPath: {normPts.Count} pts ({normPts[0].X},{normPts[0].Y}) -> ({normPts[^1].X},{normPts[^1].Y})");
+                return (
+                    new JsonObject
+                    {
+                        ["ok"] = true,
+                        ["points"] = normPts.Count,
+                        ["from"] = $"{normPts[0].X},{normPts[0].Y}",
+                        ["to"] = $"{normPts[^1].X},{normPts[^1].Y}"
+                    },
+                    null,
+                    null,
+                    true);
             }
 
             case ActionKind.TypeText:
@@ -2527,6 +2618,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
     {
         _phase = AgentPhase.Error;
         _overlay.SetAuraState(_phase, _settings.Mode, _settings.ShowScreenAura);
+        ChatMessagePosted?.Invoke(new ChatMessageItem("error", message, DateTimeOffset.UtcNow));
         StatusChanged?.Invoke(new AgentStatusUpdate(
             Phase: AgentPhase.Error,
             Mode: _settings.Mode,

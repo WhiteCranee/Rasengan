@@ -40,6 +40,13 @@ public partial class CommandBarWindow : Window
     private static readonly SolidColorBrush BrushListenBg = FreezeBrush(Color.FromArgb(238, 5, 35, 27));
     private static readonly SolidColorBrush BrushListenBorder = FreezeBrush(Color.FromRgb(16, 185, 129));
     private static readonly SolidColorBrush BrushListenDot = FreezeBrush(Color.FromRgb(52, 211, 153));
+    private static readonly SolidColorBrush BrushUserBubbleBg = FreezeBrush(Color.FromArgb(195, 23, 35, 56));
+    private static readonly SolidColorBrush BrushAssistantBubbleBg = FreezeBrush(Color.FromArgb(195, 10, 26, 40));
+    private static readonly SolidColorBrush BrushErrorBubbleBg = FreezeBrush(Color.FromArgb(215, 58, 16, 22));
+    private static readonly SolidColorBrush BrushUserLabel = FreezeBrush(Color.FromRgb(148, 163, 184));
+    private static readonly SolidColorBrush BrushAssistantLabel = FreezeBrush(Color.FromRgb(103, 232, 249));
+    private static readonly SolidColorBrush BrushErrorLabel = FreezeBrush(Color.FromRgb(252, 165, 165));
+    private static readonly SolidColorBrush BrushChatText = FreezeBrush(Color.FromRgb(241, 245, 249));
 
     private static SolidColorBrush FreezeBrush(Color c)
     {
@@ -106,6 +113,7 @@ public partial class CommandBarWindow : Window
         _orchestrator.ApprovalChanged += OnApprovalChanged;
         _orchestrator.UsageChanged += OnUsageChanged;
         _orchestrator.ActivityLogged += OnActivityLogged;
+        _orchestrator.ChatMessagePosted += OnChatMessagePosted;
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -185,6 +193,110 @@ public partial class CommandBarWindow : Window
         });
     }
 
+    public void SetVoiceOutputFromTray(bool enabled)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            RasenganSettings updated = _orchestrator.CurrentSettings;
+            updated.VoiceOutputEnabled = enabled;
+            _orchestrator.UpdateSettings(updated);
+            LoadSettingsIntoUi();
+            ShowWhisperCaption(enabled ? "Spoken TTS replies ON" : "Spoken TTS replies OFF (silent chat mode)", persistent: false, shortDuration: true);
+        });
+    }
+
+    public void SetShowShortChatFromTray(bool enabled)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            RasenganSettings updated = _orchestrator.CurrentSettings;
+            updated.ShowShortChat = enabled;
+            _orchestrator.UpdateSettings(updated);
+            LoadSettingsIntoUi();
+            if (!enabled)
+            {
+                ChatInputRow.Visibility = Visibility.Collapsed;
+                ShortChatCard.Visibility = Visibility.Collapsed;
+                UpdateWindowClickThroughState();
+            }
+            else
+            {
+                ShowWhisperCaption("Short Chat HUD enabled (Ctrl+Alt+C to type)", persistent: false, shortDuration: true);
+            }
+        });
+    }
+
+    public void OpenQuickChatInput()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            EnforceOrbAlwaysVisibleAndOnTop(forceTopMost: true);
+            ShortChatCard.Visibility = Visibility.Visible;
+            ShortChatCard.BeginAnimation(OpacityProperty, null);
+            ShortChatCard.Opacity = 1.0;
+            ChatInputRow.Visibility = Visibility.Visible;
+            ChatHotkeyHint.Text = "Esc to close";
+            _captionFadeTimer.Stop();
+            UpdateWindowClickThroughState();
+            Activate();
+            ChatInputBox.Focus();
+            ChatInputBox.CaretIndex = ChatInputBox.Text.Length;
+        });
+    }
+
+    private void CloseQuickChatInput()
+    {
+        ChatInputRow.Visibility = Visibility.Collapsed;
+        ChatHotkeyHint.Text = "Ctrl+Alt+C";
+        UpdateWindowClickThroughState();
+        if (_orchestrator.CurrentPhase is AgentPhase.Idle or AgentPhase.Listening or AgentPhase.PausedByUser)
+        {
+            _captionFadeTimer.Interval = TimeSpan.FromSeconds(12);
+            _captionFadeTimer.Start();
+        }
+    }
+
+    private void OnChatInputTextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
+    {
+        ChatInputPlaceholder.Visibility = string.IsNullOrEmpty(ChatInputBox.Text)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private async void OnChatInputKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            await SendQuickChatMessageAsync();
+        }
+        else if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            CloseQuickChatInput();
+        }
+    }
+
+    private async void OnSendChatInputClick(object sender, RoutedEventArgs e) =>
+        await SendQuickChatMessageAsync();
+
+    private void OnCloseChatInputClick(object sender, RoutedEventArgs e) =>
+        CloseQuickChatInput();
+
+    private async Task SendQuickChatMessageAsync()
+    {
+        string text = ChatInputBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            CloseQuickChatInput();
+            return;
+        }
+
+        ChatInputBox.Clear();
+        CloseQuickChatInput();
+        await _orchestrator.SubmitUserPromptAsync(text);
+    }
+
     public void SetActivationModeFromTray(VoiceActivationMode mode)
     {
         Dispatcher.BeginInvoke(() =>
@@ -215,6 +327,7 @@ public partial class CommandBarWindow : Window
 
         bool needsPointerInput = _isRepositionMode ||
                                  _isSetupOrbExpanded ||
+                                 ChatInputRow.Visibility == Visibility.Visible ||
                                  RasenganTokenCore.Visibility == Visibility.Visible ||
                                  SettingsDrawer.Visibility == Visibility.Visible ||
                                  ApprovalCard.Visibility == Visibility.Visible ||
@@ -512,6 +625,11 @@ public partial class CommandBarWindow : Window
             ? s.VisionModel
             : RasenganSettings.AvailableVisionModels[0];
 
+        ReasoningEffortCombo.ItemsSource = new[] { "low", "high" };
+        ReasoningEffortCombo.SelectedItem = string.Equals(s.ReasoningEffort, "high", StringComparison.OrdinalIgnoreCase)
+            ? "high"
+            : "low";
+
         VoiceCombo.ItemsSource = RasenganSettings.AvailableVoices;
         VoiceCombo.SelectedItem = RasenganSettings.AvailableVoices.Contains(s.VoiceId)
             ? s.VoiceId
@@ -543,6 +661,8 @@ public partial class CommandBarWindow : Window
 
         SubOnlyCheck.IsChecked = s.SubscriptionOnlyMode;
         MonthlyTokenCapBox.Text = s.LocalMonthlyTokenCap.ToString();
+        ShowShortChatCheck.IsChecked = s.ShowShortChat;
+        VoiceOutputCheck.IsChecked = s.VoiceOutputEnabled;
         VisibleInObsCheck.IsChecked = s.VisibleInObs;
         HeadphonesCheck.IsChecked = s.HeadphonesFullDuplex;
         ApprovalGateCheck.IsChecked = s.RequireApprovalForRiskyActions;
@@ -677,35 +797,121 @@ public partial class CommandBarWindow : Window
         }
     }
 
+    private void OnChatMessagePosted(ChatMessageItem item)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!_orchestrator.CurrentSettings.ShowShortChat && ChatInputRow.Visibility != Visibility.Visible)
+            {
+                return;
+            }
+
+            AppendShortChatBubble(item);
+            ShortChatCard.Visibility = Visibility.Visible;
+            FadeCaption(1.0);
+            _captionFadeTimer.Stop();
+
+            if (ChatInputRow.Visibility != Visibility.Visible &&
+                _orchestrator.CurrentPhase is not (AgentPhase.Thinking or AgentPhase.Acting or AgentPhase.AwaitingApproval))
+            {
+                _captionFadeTimer.Interval = TimeSpan.FromSeconds(16);
+                _captionFadeTimer.Start();
+            }
+        });
+    }
+
+    private void AppendShortChatBubble(ChatMessageItem item)
+    {
+        string trimmed = (item.Text ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+        {
+            return;
+        }
+
+        if (trimmed.Length > 220)
+        {
+            trimmed = string.Concat(trimmed.AsSpan(0, 219), "…");
+        }
+
+        bool isUser = string.Equals(item.Role, "user", StringComparison.OrdinalIgnoreCase);
+        bool isError = string.Equals(item.Role, "error", StringComparison.OrdinalIgnoreCase);
+
+        var bubble = new System.Windows.Controls.Border
+        {
+            Background = isError ? BrushErrorBubbleBg : (isUser ? BrushUserBubbleBg : BrushAssistantBubbleBg),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(9, 5, 9, 5),
+            Margin = new Thickness(isUser ? 28 : 0, 2, isUser ? 0 : 12, 2),
+            HorizontalAlignment = isUser ? System.Windows.HorizontalAlignment.Right : System.Windows.HorizontalAlignment.Left
+        };
+
+        var stack = new System.Windows.Controls.StackPanel();
+        stack.Children.Add(new System.Windows.Controls.TextBlock
+        {
+            Text = isError ? "Error" : (isUser ? "You" : "Rasengan"),
+            Foreground = isError ? BrushErrorLabel : (isUser ? BrushUserLabel : BrushAssistantLabel),
+            FontSize = 9.5,
+            FontWeight = FontWeights.Bold,
+            Margin = new Thickness(0, 0, 0, 1)
+        });
+        stack.Children.Add(new System.Windows.Controls.TextBlock
+        {
+            Text = trimmed,
+            Foreground = BrushChatText,
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 310
+        });
+        bubble.Child = stack;
+
+        ShortChatMessagesPanel.Children.Add(bubble);
+        while (ShortChatMessagesPanel.Children.Count > 5)
+        {
+            ShortChatMessagesPanel.Children.RemoveAt(0);
+        }
+
+        ShortChatScrollViewer.ScrollToEnd();
+    }
+
     private void ShowWhisperCaption(string text, bool persistent, bool shortDuration = false)
     {
+        if (!_orchestrator.CurrentSettings.ShowShortChat && ChatInputRow.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
         CaptionText.Text = text;
-        CaptionPill.Visibility = Visibility.Visible;
+        ShortChatCard.Visibility = Visibility.Visible;
         FadeCaption(1.0);
         _captionFadeTimer.Stop();
 
-        if (!persistent)
+        if (!persistent && ChatInputRow.Visibility != Visibility.Visible)
         {
-            _captionFadeTimer.Interval = TimeSpan.FromSeconds(shortDuration ? 1.8 : 3.2);
+            _captionFadeTimer.Interval = TimeSpan.FromSeconds(shortDuration ? 3.5 : 14.0);
             _captionFadeTimer.Start();
         }
     }
 
     private void FadeCaption(double targetOpacity)
     {
+        if (targetOpacity <= 0.01 && ChatInputRow.Visibility == Visibility.Visible)
+        {
+            return;
+        }
+
         var anim = new DoubleAnimation(targetOpacity, TimeSpan.FromMilliseconds(200));
         if (targetOpacity <= 0.01)
         {
             anim.Completed += (_, _) =>
             {
-                if (CaptionPill.Opacity <= 0.02)
+                if (ShortChatCard.Opacity <= 0.02 && ChatInputRow.Visibility != Visibility.Visible)
                 {
-                    CaptionPill.Visibility = Visibility.Collapsed;
+                    ShortChatCard.Visibility = Visibility.Collapsed;
                 }
             };
         }
 
-        CaptionPill.BeginAnimation(OpacityProperty, anim);
+        ShortChatCard.BeginAnimation(OpacityProperty, anim);
     }
 
     private void OnApprovalChanged(ApprovalRequest? request)
@@ -1284,6 +1490,7 @@ public partial class CommandBarWindow : Window
         RasenganSettings updated = _orchestrator.CurrentSettings;
         if (ModeCombo.SelectedItem is AgentMode m) updated.Mode = m;
         if (VisionModelCombo.SelectedItem is string vm) updated.VisionModel = vm;
+        if (ReasoningEffortCombo.SelectedItem is string re) updated.ReasoningEffort = re;
         if (VoiceCombo.SelectedItem is string v) updated.VoiceId = v;
         if (OrbThemeCombo.SelectedItem is string th) updated.OrbTheme = th;
         if (MonitorCombo.SelectedIndex >= 0) updated.MonitorIndex = MonitorCombo.SelectedIndex;
@@ -1295,13 +1502,14 @@ public partial class CommandBarWindow : Window
 
         updated.SubscriptionOnlyMode = SubOnlyCheck.IsChecked == true;
         updated.LocalMonthlyTokenCap = long.TryParse(MonthlyTokenCapBox.Text.Trim(), out long cap) && cap > 0 ? cap : 0;
+        updated.ShowShortChat = ShowShortChatCheck.IsChecked == true;
+        updated.VoiceOutputEnabled = VoiceOutputCheck.IsChecked == true;
         updated.VisibleInObs = VisibleInObsCheck.IsChecked == true;
         updated.HeadphonesFullDuplex = HeadphonesCheck.IsChecked == true;
         updated.RequireApprovalForRiskyActions = ApprovalGateCheck.IsChecked == true;
         updated.ShowScreenAura = ScreenAuraCheck.IsChecked == true;
         updated.ShowAgentCursor = SmoothGlideCheck.IsChecked == true;
         updated.AnimateCursorGlide = false;
-        updated.VoiceOutputEnabled = true;
 
         string? enteredKey = string.IsNullOrWhiteSpace(ApiKeyBox.Password) ? null : ApiKeyBox.Password;
         bool hadApiKeyBefore = !string.IsNullOrWhiteSpace(_secretStore.LoadApiKey());
@@ -1339,5 +1547,6 @@ public partial class CommandBarWindow : Window
         _orchestrator.ApprovalChanged -= OnApprovalChanged;
         _orchestrator.UsageChanged -= OnUsageChanged;
         _orchestrator.ActivityLogged -= OnActivityLogged;
+        _orchestrator.ChatMessagePosted -= OnChatMessagePosted;
     }
 }

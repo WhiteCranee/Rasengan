@@ -60,6 +60,10 @@ public interface IInputController
         bool smoothGlide,
         CancellationToken ct);
 
+    Task DragPathAsync(
+        IReadOnlyList<(int X, int Y)> physicalPoints,
+        CancellationToken ct) => Task.CompletedTask;
+
     Task TypeTextAsync(string text, CancellationToken ct);
 
     Task PressHotkeyAsync(IReadOnlyList<string> keys, CancellationToken ct);

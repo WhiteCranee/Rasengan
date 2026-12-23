@@ -194,15 +194,26 @@ public sealed class Win32InputController : IInputController
         }
     }
 
-    public async Task DragAsync(
+    public Task DragAsync(
         int startX,
         int startY,
         int endX,
         int endY,
         bool smoothGlide,
+        CancellationToken ct) =>
+        DragPathAsync([(startX, startY), (endX, endY)], ct);
+
+    public async Task DragPathAsync(
+        IReadOnlyList<(int X, int Y)> physicalPoints,
         CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if (physicalPoints.Count < 2)
+        {
+            return;
+        }
+
+        (int startX, int startY) = physicalPoints[0];
         UpdateMistralCursor(startX, startY);
 
         await _hardwareClickLock.WaitAsync(ct).ConfigureAwait(false);
@@ -212,34 +223,54 @@ public sealed class Win32InputController : IInputController
 
             Win32Interop.timeBeginPeriod(1);
             bool hasUserPos = Win32Interop.GetCursorPos(out Win32Interop.POINT userStart);
+            bool buttonIsDown = false;
             try
             {
+                // Move using BOTH synchronous SetCursorPos AND hardware SendInput(MOUSEEVENTF_MOVE | ABSOLUTE | VIRTUALDESK)
+                // so WinUI 3 / MS Paint / DirectManipulation / Canvas / Figma register real pointer motion events!
                 Win32Interop.SetCursorPos(startX, startY);
-                await Task.Delay(8, ct).ConfigureAwait(false);
-                SendMouseBatch([MakeButtonInput(Win32Interop.MOUSEEVENTF_LEFTDOWN)]);
-                await Task.Delay(16, ct).ConfigureAwait(false);
+                SendMouseBatch([MakeAbsoluteMoveInput(startX, startY)]);
+                await Task.Delay(20, ct).ConfigureAwait(false);
 
-                const int steps = 6;
-                for (int i = 1; i <= steps; i++)
+                SendMouseBatch([MakeAbsoluteMoveInput(startX, startY, Win32Interop.MOUSEEVENTF_LEFTDOWN)]);
+                buttonIsDown = true;
+                await Task.Delay(24, ct).ConfigureAwait(false);
+
+                for (int seg = 0; seg < physicalPoints.Count - 1; seg++)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    double t = i / (double)steps;
-                    int x = (int)Math.Round(startX + ((endX - startX) * t));
-                    int y = (int)Math.Round(startY + ((endY - startY) * t));
-                    UpdateMistralCursor(x, y);
-                    Win32Interop.SetCursorPos(x, y);
-                    await Task.Delay(6, ct).ConfigureAwait(false);
+                    (int ax, int ay) = physicalPoints[seg];
+                    (int bx, int by) = physicalPoints[seg + 1];
+                    double dist = Math.Sqrt(((bx - ax) * (double)(bx - ax)) + ((by - ay) * (double)(by - ay)));
+                    int steps = Math.Clamp((int)Math.Ceiling(dist / 10.0), 3, 44);
+
+                    for (int i = 1; i <= steps; i++)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        double t = i / (double)steps;
+                        int x = (int)Math.Round(ax + ((bx - ax) * t));
+                        int y = (int)Math.Round(ay + ((by - ay) * t));
+                        UpdateMistralCursor(x, y);
+                        SendMouseBatch([MakeAbsoluteMoveInput(x, y)]);
+                        await Task.Delay(6, ct).ConfigureAwait(false);
+                    }
                 }
 
-                SendMouseBatch([MakeButtonInput(Win32Interop.MOUSEEVENTF_LEFTUP)]);
-                await Task.Delay(12, ct).ConfigureAwait(false);
+                (int endX, int endY) = physicalPoints[^1];
+                await Task.Delay(18, ct).ConfigureAwait(false);
+                SendMouseBatch([MakeAbsoluteMoveInput(endX, endY, Win32Interop.MOUSEEVENTF_LEFTUP)]);
+                buttonIsDown = false;
+                await Task.Delay(22, ct).ConfigureAwait(false);
             }
             finally
             {
-                SendMouseBatch([MakeButtonInput(Win32Interop.MOUSEEVENTF_LEFTUP)]);
+                if (buttonIsDown)
+                {
+                    SendMouseBatch([MakeButtonInput(Win32Interop.MOUSEEVENTF_LEFTUP)]);
+                }
+
                 if (hasUserPos)
                 {
-                    Win32Interop.SetCursorPos(userStart.X, userStart.Y);
+                    RestoreUserCursorAt(userStart.X, userStart.Y);
                 }
 
                 Win32Interop.timeEndPeriod(1);
@@ -646,6 +677,35 @@ public sealed class Win32InputController : IInputController
 
     private static bool IsModifierKey(ushort vk) =>
         vk is 0x10 or 0x11 or 0x12 or 0x5B or 0x5C or 0xA0 or 0xA1 or 0xA2 or 0xA3 or 0xA4 or 0xA5;
+
+    private static Win32Interop.INPUT MakeAbsoluteMoveInput(int physicalX, int physicalY, uint extraFlags = 0)
+    {
+        int vLeft = Win32Interop.GetSystemMetrics(Win32Interop.SM_XVIRTUALSCREEN);
+        int vTop = Win32Interop.GetSystemMetrics(Win32Interop.SM_YVIRTUALSCREEN);
+        int vWidth = Math.Max(1, Win32Interop.GetSystemMetrics(Win32Interop.SM_CXVIRTUALSCREEN));
+        int vHeight = Math.Max(1, Win32Interop.GetSystemMetrics(Win32Interop.SM_CYVIRTUALSCREEN));
+
+        int absX = Math.Clamp((int)Math.Round(((physicalX - vLeft + 0.5) * 65536.0) / vWidth), 0, 65535);
+        int absY = Math.Clamp((int)Math.Round(((physicalY - vTop + 0.5) * 65536.0) / vHeight), 0, 65535);
+
+        return new Win32Interop.INPUT
+        {
+            type = Win32Interop.INPUT_MOUSE,
+            U = new Win32Interop.InputUnion
+            {
+                mi = new Win32Interop.MOUSEINPUT
+                {
+                    dx = absX,
+                    dy = absY,
+                    dwFlags = Win32Interop.MOUSEEVENTF_MOVE |
+                              Win32Interop.MOUSEEVENTF_ABSOLUTE |
+                              Win32Interop.MOUSEEVENTF_VIRTUALDESK |
+                              extraFlags,
+                    dwExtraInfo = Win32Interop.SyntheticInputMarker
+                }
+            }
+        };
+    }
 
     private static Win32Interop.INPUT MakeButtonInput(uint flags) => new()
     {

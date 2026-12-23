@@ -81,9 +81,11 @@ public sealed class MistralApiException : HttpRequestException
     public string RawBody { get; }
 
     public bool IsRecoverableHistoryError =>
-        ErrorCode is "3230" or "3210" ||
+        ErrorCode is "3230" or "3210" or "3240" ||
         string.Equals(ErrorType, "invalid_request_message_order", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(ErrorType, "invalid_request_assistant_message", StringComparison.OrdinalIgnoreCase) ||
         RawBody.Contains("Not the same number of function calls", StringComparison.OrdinalIgnoreCase) ||
+        RawBody.Contains("Assistant message must have either content or tool_calls", StringComparison.OrdinalIgnoreCase) ||
         RawBody.Contains("context_length", StringComparison.OrdinalIgnoreCase);
 
     public MistralApiException(

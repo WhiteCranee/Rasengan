@@ -89,9 +89,10 @@ public sealed class JsonSettingsStore : ISettingsStore
                         dirty = true;
                     }
 
-                    // Schema v7 migration: crisp 720p HD vision (1280px, Q76) for pinpoint aiming + wake phrase "activate"
+                    // Schema v8 migration: silent by default (TTS OFF, toggleable anytime), sleek Short Chat HUD ON,
+                    // crisp 720p HD vision (1280px, Q76), higher step budget for multi-step screen tasks
                     bool hasSchemaKey = json.Contains("\"SettingsSchemaVersion\"", StringComparison.Ordinal);
-                    if (!hasSchemaKey || loaded.SettingsSchemaVersion < 7)
+                    if (!hasSchemaKey || loaded.SettingsSchemaVersion < 8)
                     {
                         if (string.IsNullOrWhiteSpace(loaded.WakePhrase) ||
                             string.Equals(loaded.WakePhrase.Trim(), "Ninjutsu, activate.", StringComparison.OrdinalIgnoreCase))
@@ -119,17 +120,28 @@ public sealed class JsonSettingsStore : ISettingsStore
                             }
                         }
 
-                        if (loaded.CaptureMaxDimension < 1280)
+                        if (!hasSchemaKey || loaded.SettingsSchemaVersion < 7)
                         {
-                            loaded.CaptureMaxDimension = 1280;
+                            if (loaded.CaptureMaxDimension < 1280)
+                            {
+                                loaded.CaptureMaxDimension = 1280;
+                            }
+
+                            if (loaded.JpegQuality < 76)
+                            {
+                                loaded.JpegQuality = 76;
+                            }
                         }
 
-                        if (loaded.JpegQuality < 76)
+                        // v8: disable TTS voice replies by default (toggleable in Settings & Tray) and enable Short Chat HUD
+                        loaded.VoiceOutputEnabled = false;
+                        loaded.ShowShortChat = true;
+                        if (loaded.MaxStepsPerTurn < 24)
                         {
-                            loaded.JpegQuality = 76;
+                            loaded.MaxStepsPerTurn = 24;
                         }
 
-                        loaded.SettingsSchemaVersion = 7;
+                        loaded.SettingsSchemaVersion = 8;
                         dirty = true;
                     }
 
