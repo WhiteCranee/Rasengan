@@ -276,7 +276,7 @@ public sealed class RasenganSettings
     public AgentMode Mode { get; set; } = AgentMode.Act;
     public VoiceActivationMode ActivationMode { get; set; } = VoiceActivationMode.WakeWordOnly;
     public string WakePhrase { get; set; } = "activate";
-    public int SettingsSchemaVersion { get; set; } = 4;
+    public int SettingsSchemaVersion { get; set; } = 5;
     public bool SubscriptionOnlyMode { get; set; } = true;
     public long LocalMonthlyTokenCap { get; set; } = 0; // 0 = enforce server-side Mistral subscription cap (HTTP 402) only
     public int IdleMicDisconnectSeconds { get; set; } = 90;
@@ -289,7 +289,7 @@ public sealed class RasenganSettings
     public bool RequireApprovalForRiskyActions { get; set; } = false;
     public int CaptureMaxDimension { get; set; } = 1024;
     public int JpegQuality { get; set; } = 64;
-    public bool ShowScreenAura { get; set; } = true;
+    public bool ShowScreenAura { get; set; } = false;
     public bool ShowAgentCursor { get; set; } = true;
     public bool AnimateCursorGlide { get; set; } = false;
     public bool VisibleInObs { get; set; } = true;

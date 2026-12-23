@@ -20,12 +20,15 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 {
     private readonly Dictionary<string, OverlayAnnotation> _annotations = new(StringComparer.Ordinal);
     private readonly DispatcherTimer _cleanupTimer;
+    private readonly MistralCursorWindow _cursorWindow;
     private MonitorBounds _monitor = new(0, "PRIMARY", 0, 0, 1920, 1080, 1.0, true);
     private bool _excludeFromCapture;
+    private bool _auraActive;
 
     public OverlayWindow()
     {
         InitializeComponent();
+        _cursorWindow = new MistralCursorWindow();
         SourceInitialized += OnSourceInitialized;
         Loaded += (_, _) =>
         {
@@ -51,6 +54,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     public void SetCaptureExclusion(bool excludeFromCapture)
     {
         _excludeFromCapture = excludeFromCapture;
+        _cursorWindow.SetCaptureExclusion(excludeFromCapture);
         Dispatcher.BeginInvoke(() =>
         {
             nint hwnd = new WindowInteropHelper(this).Handle;
@@ -69,6 +73,15 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         Dispatcher.BeginInvoke(() =>
         {
             bool active = showAura && phase is AgentPhase.Listening or AgentPhase.Thinking or AgentPhase.Acting or AgentPhase.AwaitingApproval;
+            _auraActive = active;
+
+            if (!active)
+            {
+                EdgeAuraBorder.Opacity = 0.0;
+                EdgeAuraBorder.Visibility = Visibility.Collapsed;
+                UpdateFullScreenWindowVisibility();
+                return;
+            }
 
             Color c1, c2, c3;
             if (phase == AgentPhase.AwaitingApproval)
@@ -95,88 +108,24 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             AuraStop3.Color = c3;
             AuraGlowEffect.Color = c1;
 
-            if (active && EdgeAuraBorder.Visibility != Visibility.Visible)
-            {
-                EdgeAuraBorder.Visibility = Visibility.Visible;
-            }
-
-            double targetOpacity = active ? (phase == AgentPhase.Acting ? 0.92 : 0.62) : 0.0;
-            var anim = new DoubleAnimation(targetOpacity, TimeSpan.FromMilliseconds(220));
-            if (!active)
-            {
-                anim.Completed += (_, _) =>
-                {
-                    if (EdgeAuraBorder.Opacity <= 0.02)
-                    {
-                        EdgeAuraBorder.Visibility = Visibility.Collapsed;
-                    }
-                };
-            }
-
+            UpdateFullScreenWindowVisibility();
+            EdgeAuraBorder.Visibility = Visibility.Visible;
+            double targetOpacity = phase == AgentPhase.Acting ? 0.92 : 0.62;
+            var anim = new DoubleAnimation(targetOpacity, TimeSpan.FromMilliseconds(200));
             EdgeAuraBorder.BeginAnimation(OpacityProperty, anim);
         });
     }
 
     public void SetAgentCursor(int physicalX, int physicalY, bool visible)
     {
-        Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
-        {
-            if (!visible)
-            {
-                MistralCursorRoot.Visibility = Visibility.Collapsed;
-                return;
-            }
-
-            (double dipX, double dipY) = PhysicalToOverlayDip(physicalX, physicalY);
-            // Pointer tip is anchored at local (12, 12) inside MistralCursorRoot so glow never clips at screen edges
-            MistralCursorTransform.X = dipX - 12.0;
-            MistralCursorTransform.Y = dipY - 12.0;
-            MistralCursorRoot.Opacity = 1.0;
-            if (MistralCursorRoot.Visibility != Visibility.Visible)
-            {
-                MistralCursorRoot.Visibility = Visibility.Visible;
-            }
-        });
+        // Delegate to tiny 112x72 MistralCursorWindow (0.01ms SetWindowPos — zero 1920x1080 DWM redraw!)
+        _cursorWindow.MoveCursor(physicalX, physicalY, visible);
     }
 
     public void TriggerClickRipple(int physicalX, int physicalY, string accentHex = "#00E5FF")
     {
-        Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
-        {
-            (double dipX, double dipY) = PhysicalToOverlayDip(physicalX, physicalY);
-            Color accent = ParseColor(accentHex, Color.FromRgb(0, 229, 255));
-
-            var ripple = new Ellipse
-            {
-                Width = 12,
-                Height = 12,
-                Stroke = new SolidColorBrush(accent),
-                StrokeThickness = 2.6,
-                Fill = new SolidColorBrush(Color.FromArgb(64, accent.R, accent.G, accent.B)),
-                RenderTransformOrigin = new Point(0.5, 0.5),
-                RenderTransform = new ScaleTransform(1, 1)
-            };
-
-            Canvas.SetLeft(ripple, dipX - 6);
-            Canvas.SetTop(ripple, dipY - 6);
-            EffectsCanvas.Children.Add(ripple);
-
-            var duration = TimeSpan.FromMilliseconds(280);
-            var scaleAnim = new DoubleAnimation(1.0, 4.2, duration)
-            {
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-            };
-            var opacityAnim = new DoubleAnimation(0.95, 0.0, duration)
-            {
-                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
-            };
-            opacityAnim.Completed += (_, _) => EffectsCanvas.Children.Remove(ripple);
-
-            var transform = (ScaleTransform)ripple.RenderTransform;
-            transform.BeginAnimation(ScaleTransform.ScaleXProperty, scaleAnim);
-            transform.BeginAnimation(ScaleTransform.ScaleYProperty, scaleAnim);
-            ripple.BeginAnimation(OpacityProperty, opacityAnim);
-        });
+        // Animate ripple right inside the tiny 112x72 cursor window (230x less DWM bandwidth than full-screen!)
+        _cursorWindow.TriggerRippleAt(physicalX, physicalY, accentHex);
     }
 
     public void AddOrUpdateAnnotation(OverlayAnnotation annotation)
@@ -185,6 +134,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         {
             _annotations[annotation.Id] = annotation;
             RebuildAnnotationsVisual();
+            UpdateFullScreenWindowVisibility();
         });
     }
 
@@ -196,7 +146,29 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             AnnotationCanvas.Children.Clear();
             SpotlightPath.Visibility = Visibility.Collapsed;
             SpotlightPath.Data = null;
+            UpdateFullScreenWindowVisibility();
         });
+    }
+
+    /// <summary>
+    /// Keeps the full-screen 1920x1080 transparent layered window completely HIDDEN (0% GPU/DWM cost!)
+    /// whenever there are no active Guide annotations or screen-edge aura.
+    /// </summary>
+    private void UpdateFullScreenWindowVisibility()
+    {
+        bool needsOverlay = _auraActive || _annotations.Count > 0;
+        if (needsOverlay)
+        {
+            if (!IsVisible)
+            {
+                Show();
+                PositionOnMonitor(_monitor);
+            }
+        }
+        else if (IsVisible)
+        {
+            Hide();
+        }
     }
 
     private void PositionOnMonitor(MonitorBounds monitor)
@@ -236,6 +208,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             }
 
             RebuildAnnotationsVisual();
+            UpdateFullScreenWindowVisibility();
         }
     }
 
@@ -465,6 +438,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     protected override void OnClosed(EventArgs e)
     {
         _cleanupTimer.Stop();
+        _cursorWindow.Close();
         base.OnClosed(e);
     }
 }

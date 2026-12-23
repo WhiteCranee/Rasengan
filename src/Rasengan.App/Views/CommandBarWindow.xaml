@@ -189,7 +189,7 @@
             </Border>
         </Grid>
 
-        <!-- Unmistakable Active Listening Indicator (visible ONLY after wake-word or Push-to-Talk activation) -->
+        <!-- Unmistakable Active Listening Indicator (zero-shader lightweight glow, visible ONLY after activation) -->
         <Border x:Name="ListeningIndicatorBadge"
                 Visibility="Collapsed"
                 HorizontalAlignment="Center"
@@ -200,9 +200,6 @@
                 Padding="13,5"
                 Margin="0,-8,0,6"
                 IsHitTestVisible="False">
-            <Border.Effect>
-                <DropShadowEffect Color="#FF10B981" BlurRadius="16" ShadowDepth="0" Opacity="0.62" />
-            </Border.Effect>
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <Ellipse x:Name="ListeningPulseDot"
                          Width="9"
@@ -220,22 +217,19 @@
             </StackPanel>
         </Border>
 
-        <!-- Whisper-clean auto-fading live voice caption pill (collapsed when quiet so layered window stays tiny & 120 FPS!) -->
+        <!-- Whisper-clean auto-fading live voice caption pill (zero-shader lightweight glass) -->
         <Border x:Name="CaptionPill"
                 Visibility="Collapsed"
                 HorizontalAlignment="Center"
                 MaxWidth="420"
-                Background="#CC0A0F18"
-                BorderBrush="#3376F4FF"
+                Background="#DD0A0F18"
+                BorderBrush="#5576F4FF"
                 BorderThickness="1"
                 CornerRadius="16"
                 Padding="14,7"
                 Margin="0,-6,0,0"
                 Opacity="0"
                 IsHitTestVisible="False">
-            <Border.Effect>
-                <DropShadowEffect Color="#FF000000" BlurRadius="18" ShadowDepth="4" Opacity="0.58" />
-            </Border.Effect>
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <Ellipse x:Name="CaptionDot"
                          Width="7"

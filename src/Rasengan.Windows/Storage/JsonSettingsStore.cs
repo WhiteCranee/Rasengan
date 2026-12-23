@@ -89,9 +89,9 @@ public sealed class JsonSettingsStore : ISettingsStore
                         dirty = true;
                     }
 
-                    // Schema v4 migration: switch default wake phrase to "activate", disable "Should I proceed?" approval pauses, enable instant dual-cursor speed
+                    // Schema v5 migration: wake phrase "activate", direct execution, zero full-screen DWM aura lag by default
                     bool hasSchemaKey = json.Contains("\"SettingsSchemaVersion\"", StringComparison.Ordinal);
-                    if (!hasSchemaKey || loaded.SettingsSchemaVersion < 4)
+                    if (!hasSchemaKey || loaded.SettingsSchemaVersion < 5)
                     {
                         if (string.IsNullOrWhiteSpace(loaded.WakePhrase) ||
                             string.Equals(loaded.WakePhrase.Trim(), "Ninjutsu, activate.", StringComparison.OrdinalIgnoreCase))
@@ -99,10 +99,15 @@ public sealed class JsonSettingsStore : ISettingsStore
                             loaded.WakePhrase = "activate";
                         }
 
-                        loaded.RequireApprovalForRiskyActions = false;
-                        loaded.AnimateCursorGlide = false;
-                        loaded.ShowAgentCursor = true;
-                        loaded.SettingsSchemaVersion = 4;
+                        if (!hasSchemaKey || loaded.SettingsSchemaVersion < 4)
+                        {
+                            loaded.RequireApprovalForRiskyActions = false;
+                            loaded.AnimateCursorGlide = false;
+                            loaded.ShowAgentCursor = true;
+                        }
+
+                        loaded.ShowScreenAura = false;
+                        loaded.SettingsSchemaVersion = 5;
                         dirty = true;
                     }
 

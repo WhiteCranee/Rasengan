@@ -63,8 +63,8 @@ public partial class App : Application
         _sttClient = new VoxtralRealtimeSttClient();
         _ttsClient = new VoxtralRealtimeTtsClient();
 
+        // Keep the full-screen 1920x1080 OverlayWindow hidden at startup (0% DWM/GPU cost) — it auto-shows only for Guide annotations/aura!
         _overlayWindow = new OverlayWindow();
-        _overlayWindow.Show();
 
         // Bind Mistral's independent cursor directly to the GPU-composited overlay pointer
         inputController.AgentCursorMoved += (x, y, visible) =>
