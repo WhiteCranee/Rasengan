@@ -99,6 +99,7 @@ public sealed class MistralProtocolTests
         string updateJson = VoxtralRealtimeSttClient.BuildSessionUpdatePayload(280);
         Assert.Contains("\"pcm_s16le\"", updateJson);
         Assert.Contains("16000", updateJson);
+        Assert.Contains("\"language\":\"en\"", updateJson);
         Assert.Contains("\"turn_detection\"", updateJson);
         Assert.Contains("\"min_silence_ms\":260", updateJson);
 
@@ -213,6 +214,7 @@ public sealed class MistralProtocolTests
 
         Assert.Contains("You are Rasengan", prompt);
         Assert.Contains("Naruto", prompt);
+        Assert.Contains("English", prompt);
     }
 
     [Theory]

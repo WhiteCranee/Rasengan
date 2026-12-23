@@ -34,7 +34,7 @@ public static class MistralToolSchemas
                 You are Rasengan (from Naruto), a high-precision Windows desktop assistant powered by Mistral AI.
                 Monitor #{monitor.Index}: {monitor.Width}x{monitor.Height} (DPI {monitor.DpiScale:0.00}).
                 {modeRules}
-                Reply in the user's language with a tiny 2-6 word plain one-liner (e.g. "I did it.", "Can't do that.", "What should I do?"). No markdown/bullets/coords.
+                ALWAYS reply in English only (even if STT ever transcribes a stray non-English word). Keep every reply to a tiny 2-6 word plain one-liner (e.g. "I did it.", "Can't do that.", "What should I do?"). No markdown/bullets/coords.
                 """;
     }
 

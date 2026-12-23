@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -28,6 +29,7 @@ public partial class SideStatusWindow : Window
 
     private readonly DispatcherTimer _typeTimer;
     private readonly DispatcherTimer _hideTimer;
+    private readonly Stopwatch _typeClock = new();
     private nint _hwnd;
     private bool _excludeFromCapture;
     private bool _closing;
@@ -48,7 +50,7 @@ public partial class SideStatusWindow : Window
 
         _typeTimer = new DispatcherTimer(DispatcherPriority.Render)
         {
-            Interval = TimeSpan.FromMilliseconds(18)
+            Interval = TimeSpan.FromMilliseconds(8)
         };
         _typeTimer.Tick += OnTypeCharacterTick;
 
@@ -135,7 +137,8 @@ public partial class SideStatusWindow : Window
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
             });
 
-            _typeTimer.Interval = TimeSpan.FromMilliseconds(18);
+            _typeClock.Restart();
+            _typeTimer.Interval = TimeSpan.FromMilliseconds(10);
             _typeTimer.Start();
             // Emit first character immediately for zero-lag response
             OnTypeCharacterTick(null, EventArgs.Empty);
@@ -152,19 +155,11 @@ public partial class SideStatusWindow : Window
 
         if (_typedLength < _fullTargetText.Length)
         {
-            _typedLength++;
-            char ch = _fullTargetText[_typedLength - 1];
+            // Wall-clock driven (~140 chars/sec, ~7ms per char) so typing stays ultra-snappy (~150-200ms per short answer)
+            // regardless of Windows 15.6ms default DispatcherTimer granularity!
+            int desired = Math.Clamp((int)(_typeClock.Elapsed.TotalMilliseconds / 7.0) + 1, _typedLength + 1, _fullTargetText.Length);
+            _typedLength = desired;
             LineText.Text = _fullTargetText[.._typedLength];
-
-            // Subtle Apple-like natural rhythm: crisp 18ms flow with gentle micro-breath on punctuation
-            int nextDelayMs = ch switch
-            {
-                '.' or '!' or '?' => 62,
-                ',' or ';' or '—' or '–' => 42,
-                ' ' => 14,
-                _ => 18
-            };
-            _typeTimer.Interval = TimeSpan.FromMilliseconds(nextDelayMs);
             return;
         }
 

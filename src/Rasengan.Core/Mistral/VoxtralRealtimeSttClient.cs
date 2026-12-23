@@ -176,6 +176,7 @@ public sealed class VoxtralRealtimeSttClient : IVoxtralSttClient
                     ["encoding"] = "pcm_s16le",
                     ["sample_rate"] = 16000
                 },
+                ["language"] = "en",
                 ["target_streaming_delay_ms"] = clampedDelay,
                 ["turn_detection"] = new JsonObject
                 {
