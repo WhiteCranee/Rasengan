@@ -8,7 +8,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/WhiteCranee/Rasengan?color=00b2ff&label=Download)](https://github.com/WhiteCranee/Rasengan/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?logo=windows)](https://github.com/WhiteCranee/Rasengan/releases/latest)
 [![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-10B981.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MIT%20%2B%20NO%20CLAUDE%20(MITNC--1.0)-10B981.svg)](LICENSE)
 
 *One floating 120 FPS procedural Rasengan orb. Two independent cursors. Local offline `"activate"` wake word. Zero pre-trigger recording or screenshots.*
 
@@ -101,5 +101,5 @@ dotnet publish src/Rasengan.App/Rasengan.App.csproj -c Release -r win-x64 --self
 ---
 
 <div align="center">
-Made with ⚡ for Windows + Mistral AI · Licensed under <a href="LICENSE">MIT</a>
+Made with ⚡ for Windows + Mistral AI · Licensed under <a href="LICENSE">MIT + NO CLAUDE (MITNC-1.0)</a>
 </div>
