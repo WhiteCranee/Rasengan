@@ -119,11 +119,11 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         _overlay.SetCaptureExclusion(!_settings.VisibleInObs);
         if (_settings.Mode == AgentMode.Act && _settings.ShowAgentCursor)
         {
-            // Park Mistral's independent cursor visibly below the Rasengan orb so both cursors are ready from launch
-            _overlay.SetAgentCursor(
-                _activeMonitor.Left + (_activeMonitor.Width / 2),
-                _activeMonitor.Top + Math.Max(220, (int)(_activeMonitor.Height * 0.24)),
-                true);
+            // Park Mistral's independent cursor visibly below the Rasengan orb & sync controller state from launch
+            int parkX = _activeMonitor.Left + (_activeMonitor.Width / 2);
+            int parkY = _activeMonitor.Top + Math.Max(220, (int)(_activeMonitor.Height * 0.24));
+            _input.InitializeAgentCursor(parkX, parkY);
+            _overlay.SetAgentCursor(parkX, parkY, true);
         }
 
         _audio.MicrophoneAudioReady += OnMicrophoneAudioReady;
@@ -457,11 +457,11 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         _overlay.SetCaptureExclusion(!_settings.VisibleInObs);
         if (_settings.Mode == AgentMode.Act && _settings.ShowAgentCursor)
         {
-            // Park Mistral's independent cursor visibly below the Rasengan orb so both cursors are ready from launch
-            _overlay.SetAgentCursor(
-                _activeMonitor.Left + (_activeMonitor.Width / 2),
-                _activeMonitor.Top + Math.Max(220, (int)(_activeMonitor.Height * 0.24)),
-                true);
+            // Park Mistral's independent cursor visibly below the Rasengan orb & sync controller state from launch
+            int parkX = _activeMonitor.Left + (_activeMonitor.Width / 2);
+            int parkY = _activeMonitor.Top + Math.Max(220, (int)(_activeMonitor.Height * 0.24));
+            _input.InitializeAgentCursor(parkX, parkY);
+            _overlay.SetAgentCursor(parkX, parkY, true);
         }
         _overlay.SetAuraState(_phase, _settings.Mode, _settings.ShowScreenAura);
 
@@ -1140,7 +1140,8 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
 
             byte[]? initialImage = SelectImageToSend(frame, zoomedCropJpeg: null, out bool initialImgSent);
             bool initialUiUnchanged = IsUiUnchanged(snapshot, out ulong initialUiFp);
-            string observationPrompt = BuildObservationText(userPrompt, snapshot, isInitialUserMessage: true, uiUnchanged: initialUiUnchanged, screenUnchanged: !initialImgSent && frame is not null, screenUnavailable: frame is null);
+            CursorOverlayInfo initialCursors = ReadNormalizedCursorInfo(_activeMonitor);
+            string observationPrompt = BuildObservationText(userPrompt, snapshot, isInitialUserMessage: true, uiUnchanged: initialUiUnchanged, screenUnchanged: !initialImgSent && frame is not null, screenUnavailable: frame is null, cursorInfo: initialCursors);
             _lastSentUiFingerprint = initialUiFp;
 
             lock (_stateLock)
@@ -1426,7 +1427,8 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 byte[]? nextImage = SelectImageToSend(frame, zoomedCropJpeg: null, out stepImgSent);
                 bool nextUiUnchanged = IsUiUnchanged(snapshot, out ulong nextUiFp);
                 _lastSentUiFingerprint = nextUiFp;
-                string nextCaption = BuildObservationText(null, snapshot, isInitialUserMessage: false, uiUnchanged: nextUiUnchanged, screenUnchanged: !stepImgSent && frame is not null, screenUnavailable: frame is null);
+                CursorOverlayInfo nextCursors = ReadNormalizedCursorInfo(_activeMonitor);
+                string nextCaption = BuildObservationText(null, snapshot, isInitialUserMessage: false, uiUnchanged: nextUiUnchanged, screenUnchanged: !stepImgSent && frame is not null, screenUnavailable: frame is null, cursorInfo: nextCursors);
 
                 lock (_stateLock)
                 {
@@ -1914,7 +1916,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
     {
         TurnTimingMetrics? tm = turn.Timing;
         string netPart = tm is not null
-            ? $"payload={tm.PayloadBytes / 1024.0:0.1}KB img={tm.ImageBytes / 1024.0:0.1}KB uploadHdr={tm.UploadAndHeadersMs}ms ttft={tm.TtftMs}ms firstVis={tm.FirstVisibleMs}ms stream={tm.TotalStreamMs}ms"
+            ? $"payload={tm.PayloadBytes / 1024.0:F1}KB img={tm.ImageBytes / 1024.0:F1}KB uploadHdr={tm.UploadAndHeadersMs}ms ttft={tm.TtftMs}ms firstVis={tm.FirstVisibleMs}ms stream={tm.TotalStreamMs}ms"
             : "net=n/a";
         string tokPart = turn.Usage is not null
             ? $"tok={turn.Usage.TotalTokens}(in={turn.Usage.PromptTokens},cached={turn.Usage.CachedTokens},out={turn.Usage.CompletionTokens})"
@@ -1980,12 +1982,14 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         uiSw.Stop();
 
         var capSw = Stopwatch.StartNew();
+        CursorOverlayInfo cursorInfo = ReadNormalizedCursorInfo(_activeMonitor);
         ScreenFrame? frame = _screen.CaptureFrame(
             _activeMonitor.Index,
             maxDim,
             _settings.JpegQuality,
             forceKeyframe,
-            visualMarks: snapshot);
+            visualMarks: snapshot,
+            cursorInfo: cursorInfo);
         capSw.Stop();
 
         lock (_hotCacheLock)
@@ -1998,13 +2002,36 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         return (frame, snapshot, uiSw.ElapsedMilliseconds, capSw.ElapsedMilliseconds);
     }
 
+    private CursorOverlayInfo ReadNormalizedCursorInfo(MonitorBounds monitor)
+    {
+        int? mx = null, my = null, ux = null, uy = null;
+
+        (int X, int Y)? agentPos = _input.GetAgentCursorPosition();
+        if (agentPos.HasValue && IsPointOnMonitor(monitor, agentPos.Value.X, agentPos.Value.Y))
+        {
+            (mx, my) = CoordinateMapper.PhysicalToNormalized(monitor, agentPos.Value.X, agentPos.Value.Y);
+        }
+
+        (int X, int Y)? userPos = _input.GetUserCursorPosition();
+        if (userPos.HasValue && IsPointOnMonitor(monitor, userPos.Value.X, userPos.Value.Y))
+        {
+            (ux, uy) = CoordinateMapper.PhysicalToNormalized(monitor, userPos.Value.X, userPos.Value.Y);
+        }
+
+        return new CursorOverlayInfo(mx, my, ux, uy);
+    }
+
+    private static bool IsPointOnMonitor(MonitorBounds m, int px, int py) =>
+        px >= m.Left && px < m.Left + m.Width && py >= m.Top && py < m.Top + m.Height;
+
     private static string BuildObservationText(
         string? userPrompt,
         UiSnapshot snapshot,
         bool isInitialUserMessage,
         bool uiUnchanged,
         bool screenUnchanged,
-        bool screenUnavailable = false)
+        bool screenUnavailable = false,
+        CursorOverlayInfo? cursorInfo = null)
     {
         var sb = new StringBuilder(512);
         if (!string.IsNullOrWhiteSpace(userPrompt))
@@ -2014,6 +2041,14 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         else if (!isInitialUserMessage)
         {
             sb.AppendLine(screenUnchanged ? "Post-action (screen unchanged)." : "Post-action frame.");
+        }
+
+        if (cursorInfo is not null &&
+            (cursorInfo.MistralNormX.HasValue || cursorInfo.UserNormX.HasValue))
+        {
+            string mStr = cursorInfo.MistralNormX.HasValue ? $"({cursorInfo.MistralNormX},{cursorInfo.MistralNormY})" : "off-monitor";
+            string uStr = cursorInfo.UserNormX.HasValue ? $"({cursorInfo.UserNormX},{cursorInfo.UserNormY})" : "off-monitor";
+            sb.Append("Cursors (0..1000): MISTRAL=").Append(mStr).Append(" | USER=").AppendLine(uStr);
         }
 
         if (screenUnavailable)

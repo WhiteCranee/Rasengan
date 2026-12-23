@@ -67,7 +67,8 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
         int maxDimension,
         int jpegQuality,
         bool forceKeyframe = false,
-        UiSnapshot? visualMarks = null)
+        UiSnapshot? visualMarks = null,
+        CursorOverlayInfo? cursorInfo = null)
     {
         lock (_captureLock)
         {
@@ -97,7 +98,8 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
                 Math.Clamp(maxDimension, 640, 2560),
                 Math.Clamp(jpegQuality, 45, 95),
                 monitor,
-                visualMarks);
+                visualMarks,
+                cursorInfo);
 
             bool changed = forceKeyframe || hash != _lastHash || _lastFrame is null;
             if (!changed)
@@ -375,7 +377,8 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
         int maxDimension,
         int jpegQuality,
         MonitorBounds? monitor = null,
-        UiSnapshot? visualMarks = null)
+        UiSnapshot? visualMarks = null,
+        CursorOverlayInfo? cursorInfo = null)
     {
         double scale = Math.Min(1.0, maxDimension / (double)Math.Max(source.Width, source.Height));
         int targetW = Math.Max(1, (int)Math.Round(source.Width * scale));
@@ -394,11 +397,11 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
                 // Compute hash BEFORE drawing guides so perceptual diff compares raw desktop pixels
                 ulong rawHash = ComputeFastPerceptualHash(working);
 
-                // Burn subtle 0..1000 coordinate ruler + Set-of-Mark [#N] badges into the in-memory JPEG sent to Mistral
-                // (never shown on the user's actual desktop!) for pixel-accurate grounding across any website or app.
+                // Burn subtle 0..1000 coordinate ruler + Set-of-Mark [#N] badges + [MISTRAL]/[USER] cursor labels
+                // into the in-memory JPEG sent to Mistral (never shown on the user's actual desktop!).
                 if (monitor is not null)
                 {
-                    DrawVisionGroundingOverlay(g, targetW, targetH, monitor, visualMarks);
+                    DrawVisionGroundingOverlay(g, targetW, targetH, monitor, visualMarks, cursorInfo);
                 }
 
                 using var ms = new MemoryStream(64 * 1024);
@@ -427,7 +430,8 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
         int imgW,
         int imgH,
         MonitorBounds monitor,
-        UiSnapshot? visualMarks)
+        UiSnapshot? visualMarks,
+        CursorOverlayInfo? cursorInfo)
     {
         using var gridPen = new Pen(Color.FromArgb(46, 0, 220, 255), 1f);
         using var rulerBg = new SolidBrush(Color.FromArgb(165, 10, 14, 22));
@@ -451,43 +455,87 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
         }
 
         // Draw compact numbered [#N] Set-of-Mark badges on UIA interactive controls (top 36 most relevant)
-        if (visualMarks is null || visualMarks.Elements.Count == 0)
+        if (visualMarks is not null && visualMarks.Elements.Count > 0)
         {
-            return;
+            using var boxPen = new Pen(Color.FromArgb(140, 255, 140, 0), 1.3f);
+            using var tagBg = new SolidBrush(Color.FromArgb(220, 255, 95, 0));
+            using var tagFg = new SolidBrush(Color.White);
+            using var tagFont = new Font("Consolas", 8.5f, FontStyle.Bold);
+
+            int drawn = 0;
+            foreach (UiElementNode el in visualMarks.Elements)
+            {
+                if (drawn >= 36)
+                {
+                    break;
+                }
+
+                float bx = (float)((el.Left - monitor.Left) / (double)Math.Max(1, monitor.Width) * imgW);
+                float by = (float)((el.Top - monitor.Top) / (double)Math.Max(1, monitor.Height) * imgH);
+                float bw = (float)(el.Width / (double)Math.Max(1, monitor.Width) * imgW);
+                float bh = (float)(el.Height / (double)Math.Max(1, monitor.Height) * imgH);
+
+                if (bw < 6 || bh < 6 || bx >= imgW || by >= imgH)
+                {
+                    continue;
+                }
+
+                g.DrawRectangle(boxPen, bx, by, bw, bh);
+                string tag = el.MarkId.ToString();
+                float tagW = tag.Length * 7 + 6;
+                float tagX = Math.Clamp(bx, 0, Math.Max(0, imgW - tagW - 1));
+                float tagY = Math.Clamp(by - 13 >= 14 ? by - 13 : by, 0, Math.Max(0, imgH - 14));
+                g.FillRectangle(tagBg, tagX, tagY, tagW, 13);
+                g.DrawString(tag, tagFont, tagFg, tagX + 2, tagY);
+                drawn++;
+            }
         }
 
-        using var boxPen = new Pen(Color.FromArgb(140, 255, 140, 0), 1.3f);
-        using var tagBg = new SolidBrush(Color.FromArgb(220, 255, 95, 0));
-        using var tagFg = new SolidBrush(Color.White);
-        using var tagFont = new Font("Consolas", 8.5f, FontStyle.Bold);
-
-        int drawn = 0;
-        foreach (UiElementNode el in visualMarks.Elements)
+        // Clearly label BOTH cursors on the vision image so Mistral never confuses its own cursor with the user's mouse!
+        if (cursorInfo is not null)
         {
-            if (drawn >= 36)
+            if (cursorInfo.MistralNormX.HasValue && cursorInfo.MistralNormY.HasValue)
             {
-                break;
+                DrawCursorVisionTag(g, imgW, imgH, cursorInfo.MistralNormX.Value, cursorInfo.MistralNormY.Value,
+                    "MISTRAL", Color.FromArgb(235, 0, 229, 255), Color.FromArgb(230, 5, 24, 42));
             }
 
-            float bx = (float)((el.Left - monitor.Left) / (double)Math.Max(1, monitor.Width) * imgW);
-            float by = (float)((el.Top - monitor.Top) / (double)Math.Max(1, monitor.Height) * imgH);
-            float bw = (float)(el.Width / (double)Math.Max(1, monitor.Width) * imgW);
-            float bh = (float)(el.Height / (double)Math.Max(1, monitor.Height) * imgH);
-
-            if (bw < 6 || bh < 6 || bx >= imgW || by >= imgH)
+            if (cursorInfo.UserNormX.HasValue && cursorInfo.UserNormY.HasValue)
             {
-                continue;
+                DrawCursorVisionTag(g, imgW, imgH, cursorInfo.UserNormX.Value, cursorInfo.UserNormY.Value,
+                    "USER", Color.FromArgb(245, 255, 64, 180), Color.FromArgb(230, 42, 6, 30));
             }
-
-            g.DrawRectangle(boxPen, bx, by, bw, bh);
-            string tag = el.MarkId.ToString();
-            float tagW = tag.Length * 7 + 6;
-            float tagX = Math.Clamp(bx, 0, Math.Max(0, imgW - tagW - 1));
-            float tagY = Math.Clamp(by - 13 >= 14 ? by - 13 : by, 0, Math.Max(0, imgH - 14));
-            g.FillRectangle(tagBg, tagX, tagY, tagW, 13);
-            g.DrawString(tag, tagFont, tagFg, tagX + 2, tagY);
-            drawn++;
         }
+    }
+
+    private static void DrawCursorVisionTag(
+        Graphics g,
+        int imgW,
+        int imgH,
+        int normX,
+        int normY,
+        string label,
+        Color ringColor,
+        Color bgColor)
+    {
+        float cx = (float)(Math.Clamp(normX, 0, 1000) / 1000.0 * imgW);
+        float cy = (float)(Math.Clamp(normY, 0, 1000) / 1000.0 * imgH);
+
+        using var pen = new Pen(ringColor, 2.0f);
+        using var bg = new SolidBrush(bgColor);
+        using var fg = new SolidBrush(ringColor);
+        using var font = new Font("Consolas", 8.5f, FontStyle.Bold);
+
+        g.DrawEllipse(pen, cx - 7, cy - 7, 14, 14);
+        g.DrawLine(pen, cx - 10, cy, cx + 10, cy);
+        g.DrawLine(pen, cx, cy - 10, cx, cy + 10);
+
+        float tagW = (label.Length * 7) + 8;
+        float tagX = Math.Clamp(cx + 10, 2, Math.Max(2, imgW - tagW - 2));
+        float tagY = Math.Clamp(cy - 8, 14, Math.Max(14, imgH - 16));
+        g.FillRectangle(bg, tagX, tagY, tagW, 14);
+        g.DrawRectangle(pen, tagX, tagY, tagW, 14);
+        g.DrawString(label, font, fg, tagX + 3, tagY);
     }
 
     private static ulong ComputeFastPerceptualHash(Bitmap bmp)

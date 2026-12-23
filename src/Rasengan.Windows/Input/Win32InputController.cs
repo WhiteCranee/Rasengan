@@ -54,6 +54,7 @@ public sealed class Win32InputController : IInputController
     private readonly SemaphoreSlim _hardwareClickLock = new(1, 1);
     private int _agentX;
     private int _agentY;
+    private bool _agentInitialized;
 
     /// <summary>
     /// Raised whenever Mistral's independent cursor moves so OverlayWindow renders it at zero lag
@@ -62,6 +63,20 @@ public sealed class Win32InputController : IInputController
     public event Action<int, int, bool>? AgentCursorMoved;
 
     public (int X, int Y) AgentCursorPosition => (Volatile.Read(ref _agentX), Volatile.Read(ref _agentY));
+
+    public (int X, int Y)? GetAgentCursorPosition() =>
+        _agentInitialized ? (Volatile.Read(ref _agentX), Volatile.Read(ref _agentY)) : null;
+
+    public (int X, int Y)? GetUserCursorPosition() =>
+        Win32Interop.GetCursorPos(out Win32Interop.POINT pt) ? (pt.X, pt.Y) : null;
+
+    public void InitializeAgentCursor(int physicalX, int physicalY)
+    {
+        Volatile.Write(ref _agentX, physicalX);
+        Volatile.Write(ref _agentY, physicalY);
+        _agentInitialized = true;
+        AgentCursorMoved?.Invoke(physicalX, physicalY, true);
+    }
 
     public Task MoveMouseAsync(int physicalX, int physicalY, bool smoothGlide, CancellationToken ct)
     {
@@ -96,32 +111,42 @@ public sealed class Win32InputController : IInputController
         try
         {
             // Never interrupt an active user click or drag — wait briefly if user is physically holding a mouse button
-            await WaitUntilUserReleasesMouseButtonsAsync(maxWaitMs: 350, ct).ConfigureAwait(false);
+            await WaitUntilUserReleasesMouseButtonsAsync(maxWaitMs: 400, ct).ConfigureAwait(false);
 
             Win32Interop.timeBeginPeriod(1);
             try
             {
                 bool hasUserPos = Win32Interop.GetCursorPos(out Win32Interop.POINT userStart);
-                (int absX, int absY) = ToVirtualAbsolute(physicalX, physicalY);
 
-                // Atomic single-call MOVE + DOWN + UP for tap 1 (sub-millisecond injection)
-                SendAtomicMoveAndTap(absX, absY, downFlag, upFlag);
-                bool hasLanded = Win32Interop.GetCursorPos(out Win32Interop.POINT landed);
+                // Synchronous pixel-exact cursor positioning eliminates async SendInput/GetCursorPos race
+                // and prevents any multi-monitor 0..65535 quantization drift or cursor flinging!
+                Win32Interop.SetCursorPos(physicalX, physicalY);
+                bool hasExactLanded = Win32Interop.GetCursorPos(out Win32Interop.POINT exactLanded) &&
+                                      Math.Abs(exactLanded.X - physicalX) <= 2 &&
+                                      Math.Abs(exactLanded.Y - physicalY) <= 2;
 
-                for (int i = 1; i < count; i++)
+                // Brief hover settle so browsers (Firefox/Chrome/Electron/React) update hit-test target
+                await Task.Delay(6, ct).ConfigureAwait(false);
+
+                for (int i = 0; i < count; i++)
                 {
                     ct.ThrowIfCancellationRequested();
-                    await Task.Delay(18, ct).ConfigureAwait(false);
-                    SendAtomicMoveAndTap(absX, absY, downFlag, upFlag);
-                    hasLanded = Win32Interop.GetCursorPos(out landed);
+                    SendMouseBatch([MakeButtonInput(downFlag)]);
+                    await Task.Delay(14, ct).ConfigureAwait(false);
+                    SendMouseBatch([MakeButtonInput(upFlag)]);
+
+                    if (i + 1 < count)
+                    {
+                        await Task.Delay(24, ct).ConfigureAwait(false);
+                    }
                 }
 
-                // Exact 8 ms settle so WPF/Chromium/Firefox message loops process WM_*BUTTONUP inside target bounds
-                await Task.Delay(8, ct).ConfigureAwait(false);
+                // Commit window so target web/WPF control completes focus/click before restoring user's physical cursor
+                await Task.Delay(14, ct).ConfigureAwait(false);
 
                 if (hasUserPos)
                 {
-                    RestoreUserCursorWithMotionCompensation(userStart, hasLanded ? landed : new Win32Interop.POINT { X = physicalX, Y = physicalY });
+                    RestoreUserCursorWithMotionCompensation(userStart, exactLanded, hasExactLanded);
                 }
             }
             finally
@@ -155,16 +180,12 @@ public sealed class Win32InputController : IInputController
             bool hasUserPos = Win32Interop.GetCursorPos(out Win32Interop.POINT userStart);
             try
             {
-                (int sAbsX, int sAbsY) = ToVirtualAbsolute(startX, startY);
-                SendMouseBatch(
-                [
-                    MakeMoveInput(sAbsX, sAbsY),
-                    MakeButtonInput(Win32Interop.MOUSEEVENTF_LEFTDOWN)
-                ]);
+                Win32Interop.SetCursorPos(startX, startY);
+                await Task.Delay(8, ct).ConfigureAwait(false);
+                SendMouseBatch([MakeButtonInput(Win32Interop.MOUSEEVENTF_LEFTDOWN)]);
+                await Task.Delay(16, ct).ConfigureAwait(false);
 
-                await Task.Delay(14, ct).ConfigureAwait(false);
-
-                const int steps = 5;
+                const int steps = 6;
                 for (int i = 1; i <= steps; i++)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -172,13 +193,12 @@ public sealed class Win32InputController : IInputController
                     int x = (int)Math.Round(startX + ((endX - startX) * t));
                     int y = (int)Math.Round(startY + ((endY - startY) * t));
                     UpdateMistralCursor(x, y);
-                    (int ax, int ay) = ToVirtualAbsolute(x, y);
-                    SendMouseBatch([MakeMoveInput(ax, ay)]);
-                    await Task.Delay(5, ct).ConfigureAwait(false);
+                    Win32Interop.SetCursorPos(x, y);
+                    await Task.Delay(6, ct).ConfigureAwait(false);
                 }
 
                 SendMouseBatch([MakeButtonInput(Win32Interop.MOUSEEVENTF_LEFTUP)]);
-                await Task.Delay(8, ct).ConfigureAwait(false);
+                await Task.Delay(12, ct).ConfigureAwait(false);
             }
             finally
             {
@@ -400,19 +420,21 @@ public sealed class Win32InputController : IInputController
             try
             {
                 bool hasUserPos = Win32Interop.GetCursorPos(out Win32Interop.POINT userStart);
-                (int ax, int ay) = ToVirtualAbsolute(physicalX, physicalY);
+                Win32Interop.SetCursorPos(physicalX, physicalY);
+                bool hasExactLanded = Win32Interop.GetCursorPos(out Win32Interop.POINT exactLanded) &&
+                                      Math.Abs(exactLanded.X - physicalX) <= 2 &&
+                                      Math.Abs(exactLanded.Y - physicalY) <= 2;
 
-                var inputs = new List<Win32Interop.INPUT>(3) { MakeMoveInput(ax, ay) };
+                var inputs = new List<Win32Interop.INPUT>(2);
                 if (deltaY != 0) inputs.Add(MakeWheelInput(Win32Interop.MOUSEEVENTF_WHEEL, deltaY * 120));
                 if (deltaX != 0) inputs.Add(MakeWheelInput(Win32Interop.MOUSEEVENTF_HWHEEL, deltaX * 120));
-                SendMouseBatch(inputs.ToArray());
+                if (inputs.Count > 0) SendMouseBatch(inputs.ToArray());
 
-                bool hasLanded = Win32Interop.GetCursorPos(out Win32Interop.POINT landed);
-                await Task.Delay(5, ct).ConfigureAwait(false);
+                await Task.Delay(8, ct).ConfigureAwait(false);
 
                 if (hasUserPos)
                 {
-                    RestoreUserCursorWithMotionCompensation(userStart, hasLanded ? landed : new Win32Interop.POINT { X = physicalX, Y = physicalY });
+                    RestoreUserCursorWithMotionCompensation(userStart, exactLanded, hasExactLanded);
                 }
             }
             finally
@@ -493,6 +515,7 @@ public sealed class Win32InputController : IInputController
     {
         Volatile.Write(ref _agentX, physicalX);
         Volatile.Write(ref _agentY, physicalY);
+        _agentInitialized = true;
         AgentCursorMoved?.Invoke(physicalX, physicalY, true);
     }
 
@@ -518,18 +541,19 @@ public sealed class Win32InputController : IInputController
 
     private static void RestoreUserCursorWithMotionCompensation(
         Win32Interop.POINT userStart,
-        Win32Interop.POINT landedAtTarget)
+        Win32Interop.POINT exactLandedAtTarget,
+        bool hasExactLanded)
     {
         int restoreX = userStart.X;
         int restoreY = userStart.Y;
 
-        if (Win32Interop.GetCursorPos(out Win32Interop.POINT afterWait))
+        if (hasExactLanded && Win32Interop.GetCursorPos(out Win32Interop.POINT afterWait))
         {
-            int dx = afterWait.X - landedAtTarget.X;
-            int dy = afterWait.Y - landedAtTarget.Y;
+            int dx = afterWait.X - exactLandedAtTarget.X;
+            int dy = afterWait.Y - exactLandedAtTarget.Y;
 
-            // Preserve any physical mouse movement the user made during the ~8 ms micro-click!
-            if (Math.Abs(dx) < 260 && Math.Abs(dy) < 260)
+            // Only apply genuine physical user mouse movement recorded after synchronous SetCursorPos(target)
+            if (Math.Abs(dx) < 220 && Math.Abs(dy) < 220)
             {
                 restoreX += dx;
                 restoreY += dy;
@@ -595,33 +619,6 @@ public sealed class Win32InputController : IInputController
     private static bool IsModifierKey(ushort vk) =>
         vk is 0x10 or 0x11 or 0x12 or 0x5B or 0x5C or 0xA0 or 0xA1 or 0xA2 or 0xA3 or 0xA4 or 0xA5;
 
-    private static (int AbsX, int AbsY) ToVirtualAbsolute(int physicalX, int physicalY)
-    {
-        int vLeft = Win32Interop.GetSystemMetrics(Win32Interop.SM_XVIRTUALSCREEN);
-        int vTop = Win32Interop.GetSystemMetrics(Win32Interop.SM_YVIRTUALSCREEN);
-        int vWidth = Math.Max(1, Win32Interop.GetSystemMetrics(Win32Interop.SM_CXVIRTUALSCREEN));
-        int vHeight = Math.Max(1, Win32Interop.GetSystemMetrics(Win32Interop.SM_CYVIRTUALSCREEN));
-
-        int absX = (int)Math.Round((physicalX - vLeft) * 65535.0 / Math.Max(1, vWidth - 1));
-        int absY = (int)Math.Round((physicalY - vTop) * 65535.0 / Math.Max(1, vHeight - 1));
-        return (Math.Clamp(absX, 0, 65535), Math.Clamp(absY, 0, 65535));
-    }
-
-    private static Win32Interop.INPUT MakeMoveInput(int absX, int absY) => new()
-    {
-        type = Win32Interop.INPUT_MOUSE,
-        U = new Win32Interop.InputUnion
-        {
-            mi = new Win32Interop.MOUSEINPUT
-            {
-                dx = absX,
-                dy = absY,
-                dwFlags = Win32Interop.MOUSEEVENTF_MOVE | Win32Interop.MOUSEEVENTF_ABSOLUTE | Win32Interop.MOUSEEVENTF_VIRTUALDESK,
-                dwExtraInfo = Win32Interop.SyntheticInputMarker
-            }
-        }
-    };
-
     private static Win32Interop.INPUT MakeButtonInput(uint flags) => new()
     {
         type = Win32Interop.INPUT_MOUSE,
@@ -648,17 +645,6 @@ public sealed class Win32InputController : IInputController
             }
         }
     };
-
-    private static void SendAtomicMoveAndTap(int absX, int absY, uint downFlag, uint upFlag)
-    {
-        Win32Interop.INPUT[] batch =
-        [
-            MakeMoveInput(absX, absY),
-            MakeButtonInput(downFlag),
-            MakeButtonInput(upFlag)
-        ];
-        Win32Interop.SendInput((uint)batch.Length, batch, Marshal.SizeOf<Win32Interop.INPUT>());
-    }
 
     private static void SendMouseBatch(Win32Interop.INPUT[] batch) =>
         Win32Interop.SendInput((uint)batch.Length, batch, Marshal.SizeOf<Win32Interop.INPUT>());

@@ -11,7 +11,8 @@ public interface IScreenCapturer : IDisposable
         int maxDimension,
         int jpegQuality,
         bool forceKeyframe = false,
-        UiSnapshot? visualMarks = null);
+        UiSnapshot? visualMarks = null,
+        CursorOverlayInfo? cursorInfo = null);
 
     byte[]? CaptureCroppedRegion(
         int monitorIndex,
@@ -54,6 +55,10 @@ public interface IInputController
     Task ScrollAsync(int physicalX, int physicalY, int deltaX, int deltaY, CancellationToken ct);
 
     bool FocusWindow(string query);
+
+    (int X, int Y)? GetAgentCursorPosition() => null;
+    (int X, int Y)? GetUserCursorPosition() => null;
+    void InitializeAgentCursor(int physicalX, int physicalY) { }
 }
 
 public interface IOverlayPresenter

@@ -315,6 +315,31 @@ public sealed class CoordinateAndOrchestratorTests
     }
 
     [Fact]
+    public async Task Orchestrator_SendsDistinctMistralAndUserCursorPositionsToVisionAndPrompt()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Input.UserCursorPos = (1440, 810); // (750, 750) in 0..1000 normalized on 1920x1080
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            "I see both cursors.",
+            [new AgentAction("d1", ActionKind.Done, Summary: "Done")],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("What am I pointing at?");
+        await WaitUntilAsync(() => fx.Vision.CallCount == 1 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        Assert.NotNull(fx.Screen.LastCursorInfo);
+        Assert.InRange(fx.Screen.LastCursorInfo!.MistralNormX!.Value, 498, 502);
+        Assert.InRange(fx.Screen.LastCursorInfo.UserNormX!.Value, 748, 752);
+        Assert.InRange(fx.Screen.LastCursorInfo.UserNormY!.Value, 748, 752);
+
+        MistralMessage userMsg = fx.Vision.LastMessages!.Last(static m => m.Role == "user");
+        Assert.Contains("Cursors (0..1000): MISTRAL=", userMsg.Text);
+        Assert.Contains($"| USER=({fx.Screen.LastCursorInfo.UserNormX},{fx.Screen.LastCursorInfo.UserNormY})", userMsg.Text);
+
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
     public async Task Orchestrator_WakeWordOnlyStandby_BlocksAllAudioAndScreenCaptureBeforeTrigger()
     {
         var fx = new OrchestratorFixture(AgentMode.Act);
@@ -506,10 +531,12 @@ public sealed class CoordinateAndOrchestratorTests
     {
         private readonly MonitorBounds _mon = new(0, "PRIMARY", 0, 0, 1920, 1080, 1.0, true);
         public int CaptureCount { get; private set; }
+        public CursorOverlayInfo? LastCursorInfo { get; private set; }
         public IReadOnlyList<MonitorBounds> GetMonitors() => [_mon];
-        public ScreenFrame? CaptureFrame(int monitorIndex, int maxDimension, int jpegQuality, bool forceKeyframe = false, UiSnapshot? visualMarks = null)
+        public ScreenFrame? CaptureFrame(int monitorIndex, int maxDimension, int jpegQuality, bool forceKeyframe = false, UiSnapshot? visualMarks = null, CursorOverlayInfo? cursorInfo = null)
         {
             CaptureCount++;
+            LastCursorInfo = cursorInfo;
             return new([0xFF, 0xD8, 0xFF, 0xD9], _mon, 1280, 720, DateTimeOffset.UtcNow, 12345UL, forceKeyframe);
         }
         public byte[]? CaptureCroppedRegion(int monitorIndex, int normX, int normY, int normWidth, int normHeight, int jpegQuality) =>
@@ -531,6 +558,12 @@ public sealed class CoordinateAndOrchestratorTests
     {
         public List<(int X, int Y, MouseButtonKind Button, int Count)> Clicks { get; } = new();
         public List<IReadOnlyList<string>> Hotkeys { get; } = new();
+        public (int X, int Y)? AgentCursorPos { get; set; }
+        public (int X, int Y)? UserCursorPos { get; set; } = (384, 216);
+
+        public (int X, int Y)? GetAgentCursorPosition() => AgentCursorPos;
+        public (int X, int Y)? GetUserCursorPosition() => UserCursorPos;
+        public void InitializeAgentCursor(int physicalX, int physicalY) => AgentCursorPos = (physicalX, physicalY);
 
         public Task MoveMouseAsync(int physicalX, int physicalY, bool smoothGlide, CancellationToken ct) => Task.CompletedTask;
         public Task ClickAsync(int physicalX, int physicalY, MouseButtonKind button, int clickCount, bool smoothGlide, CancellationToken ct)

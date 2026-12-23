@@ -86,6 +86,12 @@ public sealed record ScreenFrame(
     ulong ContentHash,
     bool IsKeyframe);
 
+public sealed record CursorOverlayInfo(
+    int? MistralNormX,
+    int? MistralNormY,
+    int? UserNormX,
+    int? UserNormY);
+
 public sealed record UiElementNode(
     int MarkId,
     string Name,

@@ -112,8 +112,9 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             }
 
             (double dipX, double dipY) = PhysicalToOverlayDip(physicalX, physicalY);
-            MistralCursorTransform.X = dipX;
-            MistralCursorTransform.Y = dipY;
+            // Pointer tip is anchored at local (12, 12) inside MistralCursorRoot so glow never clips at screen edges
+            MistralCursorTransform.X = dipX - 12.0;
+            MistralCursorTransform.Y = dipY - 12.0;
             MistralCursorRoot.Opacity = 1.0;
             if (MistralCursorRoot.Visibility != Visibility.Visible)
             {
