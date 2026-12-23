@@ -1,0 +1,44 @@
+<Window x:Class="Rasengan.App.Views.SideStatusWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Rasengan Side Status"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        ResizeMode="NoResize"
+        SizeToContent="WidthAndHeight"
+        IsHitTestVisible="False">
+    <!-- Pure minimal side-of-screen one-liner whisper (zero chat box, 100% click-through, OBS-visible) -->
+    <Border x:Name="OneLinerRoot"
+            Background="#C8070C16"
+            BorderBrush="#5538E8FF"
+            BorderThickness="1"
+            CornerRadius="12"
+            Padding="12,6"
+            Margin="4"
+            MaxWidth="310"
+            Opacity="0"
+            IsHitTestVisible="False">
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Ellipse x:Name="AccentDot"
+                     Width="7"
+                     Height="7"
+                     Fill="#FF38E8FF"
+                     Margin="0,0,8,0"
+                     VerticalAlignment="Center" />
+            <TextBlock x:Name="LineText"
+                       Text=""
+                       Foreground="#FFF8FAFC"
+                       FontFamily="Segoe UI Variable Display, Segoe UI"
+                       FontSize="13"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis"
+                       TextWrapping="NoWrap"
+                       MaxWidth="268"
+                       VerticalAlignment="Center" />
+        </StackPanel>
+    </Border>
+</Window>

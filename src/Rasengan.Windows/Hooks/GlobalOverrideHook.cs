@@ -15,7 +15,6 @@ public sealed class GlobalOverrideHook : IDisposable
 {
     private const uint VK_ESCAPE = 0x1B;
     private const uint VK_SPACE = 0x20;
-    private const uint VK_C = 0x43;
     private const int VK_SHIFT = 0x10;
     private const int VK_CONTROL = 0x11;
     private const int VK_MENU = 0x12;
@@ -33,7 +32,6 @@ public sealed class GlobalOverrideHook : IDisposable
 
     public event Action? EmergencyStopRequested;
     public event Action? SummonHotkeyPressed;
-    public event Action? ChatInputHotkeyPressed;
     public event Action? PushToTalkPressed;
     public event Action? PushToTalkReleased;
 
@@ -85,15 +83,6 @@ public sealed class GlobalOverrideHook : IDisposable
                             {
                                 _pttHeld = true;
                                 ThreadPool.QueueUserWorkItem(_ => PushToTalkPressed?.Invoke());
-                            }
-                        }
-                        else if (ctrlDown && altDown && !shiftDown && hookData.vkCode == VK_C)
-                        {
-                            DateTimeOffset now = DateTimeOffset.UtcNow;
-                            if ((now - _lastHotkeyTrigger).TotalMilliseconds > 300)
-                            {
-                                _lastHotkeyTrigger = now;
-                                ThreadPool.QueueUserWorkItem(_ => ChatInputHotkeyPressed?.Invoke());
                             }
                         }
                         else if (ctrlDown && shiftDown)

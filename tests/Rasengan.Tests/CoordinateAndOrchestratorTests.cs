@@ -433,6 +433,82 @@ public sealed class CoordinateAndOrchestratorTests
     }
 
     [Fact]
+    public async Task Orchestrator_SpeculativeMidSpeech_PreAimsCursor_LaunchesEarly_AndDedupesFinalTranscript()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [
+                new AgentAction("c1", ActionKind.Click, MarkId: 1, Reason: "Click Search"),
+                new AgentAction("d1", ActionKind.Done, Summary: "I did it.")
+            ],
+            "tool_calls"));
+
+        // Activate voice session (just like wake-word / continuous listening) then emit crystal-clear mid-speech delta naming "Search"
+        await fx.Orchestrator.TriggerManualListenOnceAsync();
+        fx.Stt.SimulateSpeechStarted();
+        await WaitUntilAsync(() => fx.Screen.CaptureCount >= 1);
+        fx.Stt.SimulateTranscriptDelta("Click Search");
+
+        // Speculative early engine should pre-aim AND launch Mistral BEFORE TranscriptCompleted even arrives!
+        await WaitUntilAsync(() => fx.Vision.CallCount == 1 && fx.Input.Clicks.Count == 1 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        // When final transcript arrives with trivial punctuation/filler ("Click Search please."), it MUST NOT double-fire!
+        fx.Stt.SimulateTranscriptCompleted("Click Search please.");
+        await Task.Delay(80);
+
+        Assert.Equal(1, fx.Vision.CallCount);
+        Assert.Single(fx.Input.Clicks);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_SpeculativeMidSpeech_ReactsToExtendedSentenceWhenUserAddsMoreInstructions()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [new AgentAction("d1", ActionKind.Done, Summary: "Focused.")],
+            "tool_calls"));
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [new AgentAction("d2", ActionKind.Done, Summary: "Searched cats.")],
+            "tool_calls"));
+
+        await fx.Orchestrator.TriggerManualListenOnceAsync();
+        fx.Stt.SimulateSpeechStarted();
+        await WaitUntilAsync(() => fx.Screen.CaptureCount >= 1);
+        fx.Stt.SimulateTranscriptDelta("Click Search");
+        await WaitUntilAsync(() => fx.Vision.CallCount == 1 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        // User kept talking and added a genuinely new instruction — must NOT be deduped!
+        fx.Stt.SimulateTranscriptCompleted("Click Search and type cute cats");
+        await WaitUntilAsync(() => fx.Vision.CallCount == 2 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        Assert.Equal(2, fx.Vision.CallCount);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public void SpeculativeIntentClassifier_RejectsDanglingFragmentsAndAcceptsClearCommands()
+    {
+        var snap = new UiSnapshot("X", "firefox", [new UiElementNode(1, "Post", "Button", "btnPost", true, false, 400, 800, 96, 48, 233, 765)]);
+
+        Assert.False(RasenganOrchestrator.IsCrystalClearActionableIntent("Click the", snap, out _));
+        Assert.False(RasenganOrchestrator.IsCrystalClearActionableIntent("Open Paint and", snap, out _));
+        Assert.False(RasenganOrchestrator.IsCrystalClearActionableIntent("hello", snap, out _));
+
+        Assert.True(RasenganOrchestrator.IsCrystalClearActionableIntent("Click Post", snap, out bool immediate));
+        Assert.True(immediate);
+
+        Assert.True(RasenganOrchestrator.IsCrystalClearActionableIntent("Open Firefox on my screen.", null, out bool punctImmediate));
+        Assert.True(punctImmediate);
+
+        Assert.True(RasenganOrchestrator.IsSpeculativeCoveredByFinal("Click Post", "Click Post please."));
+        Assert.False(RasenganOrchestrator.IsSpeculativeCoveredByFinal("Click Post", "Click Post and then close tab"));
+    }
+
+    [Fact]
     public async Task Orchestrator_AutoHealsOnMistral3230HistoryError_WithoutSurfacingFailure()
     {
         var fx = new OrchestratorFixture(AgentMode.Act);
@@ -964,6 +1040,7 @@ public sealed class CoordinateAndOrchestratorTests
         public int SentAudioChunkCount { get; private set; }
         public int CommitCount { get; private set; }
         public void SimulateSpeechStarted() => SpeechStarted?.Invoke();
+        public void SimulateTranscriptDelta(string partial) => TranscriptDelta?.Invoke(partial);
         public void SimulateTranscriptCompleted(string text) => TranscriptCompleted?.Invoke(text);
         public Task ConnectAsync(string apiKey, string model, int targetStreamingDelayMs, CancellationToken ct) { IsConnected = true; return Task.CompletedTask; }
         public Task SendAudioChunkAsync(ReadOnlyMemory<byte> pcm16kMono16, CancellationToken ct) { SentAudioChunkCount++; return Task.CompletedTask; }

@@ -217,111 +217,7 @@
             </StackPanel>
         </Border>
 
-        <!-- Compact Sleek Short-Chat HUD (click-through when passive; press Ctrl+Alt+C or Tray -> Type in Chat to type directly!) -->
-        <Border x:Name="ShortChatCard"
-                Visibility="Collapsed"
-                HorizontalAlignment="Center"
-                Width="372"
-                Background="#E8090F1B"
-                BorderBrush="#6638E8FF"
-                BorderThickness="1"
-                CornerRadius="16"
-                Padding="12,8"
-                Margin="0,2,0,0"
-                Opacity="0">
-            <StackPanel>
-                <!-- Slim live status header -->
-                <DockPanel Margin="0,0,0,5">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Ellipse x:Name="CaptionDot"
-                                 Width="7"
-                                 Height="7"
-                                 Fill="#FF38BDF8"
-                                 Margin="0,0,7,0"
-                                 VerticalAlignment="Center" />
-                        <TextBlock Text="RASENGAN"
-                                   Foreground="#FF7DF9FF"
-                                   FontFamily="Segoe UI Variable Display, Segoe UI"
-                                   FontSize="9.5"
-                                   FontWeight="Bold"
-                                   VerticalAlignment="Center" />
-                        <TextBlock x:Name="CaptionText"
-                                   Text=""
-                                   Foreground="#FF94A3B8"
-                                   FontSize="10"
-                                   Margin="7,0,0,0"
-                                   MaxWidth="215"
-                                   TextTrimming="CharacterEllipsis"
-                                   VerticalAlignment="Center" />
-                    </StackPanel>
-                    <TextBlock x:Name="ChatHotkeyHint"
-                               DockPanel.Dock="Right"
-                               Text="Ctrl+Alt+C"
-                               Foreground="#7794A3B8"
-                               FontFamily="Cascadia Mono, Consolas"
-                               FontSize="9"
-                               VerticalAlignment="Center" />
-                </DockPanel>
-
-                <!-- Short compact chat messages (last 5 turns) -->
-                <ScrollViewer x:Name="ShortChatScrollViewer"
-                              MaxHeight="136"
-                              VerticalScrollBarVisibility="Auto"
-                              HorizontalScrollBarVisibility="Disabled">
-                    <StackPanel x:Name="ShortChatMessagesPanel" />
-                </ScrollViewer>
-
-                <!-- Collapsible 1-line Quick Chat Input (visible only when user opens chat via Ctrl+Alt+C / Tray) -->
-                <Grid x:Name="ChatInputRow"
-                      Visibility="Collapsed"
-                      Margin="0,7,0,0">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <Border Background="#FF0D1526"
-                            BorderBrush="#8838E8FF"
-                            BorderThickness="1"
-                            CornerRadius="10"
-                            Padding="8,4"
-                            Margin="0,0,6,0">
-                        <Grid>
-                            <TextBlock x:Name="ChatInputPlaceholder"
-                                       Text="Message Rasengan… (Enter to send)"
-                                       Foreground="#FF64748B"
-                                       FontSize="11.5"
-                                       VerticalAlignment="Center"
-                                       IsHitTestVisible="False" />
-                            <TextBox x:Name="ChatInputBox"
-                                     Background="Transparent"
-                                     Foreground="White"
-                                     CaretBrush="#FF38F9FF"
-                                     BorderThickness="0"
-                                     FontSize="11.5"
-                                     VerticalContentAlignment="Center"
-                                     TextChanged="OnChatInputTextChanged"
-                                     KeyDown="OnChatInputKeyDown" />
-                        </Grid>
-                    </Border>
-                    <Button Grid.Column="1"
-                            Content="Send"
-                            Style="{StaticResource PillIconButton}"
-                            Background="#FF0284C7"
-                            Foreground="White"
-                            FontWeight="SemiBold"
-                            Padding="10,4"
-                            Margin="0,0,4,0"
-                            Click="OnSendChatInputClick" />
-                    <Button Grid.Column="2"
-                            Content="✕"
-                            Style="{StaticResource PillIconButton}"
-                            Padding="7,4"
-                            ToolTip="Close input (Esc)"
-                            Click="OnCloseChatInputClick" />
-                </Grid>
-            </StackPanel>
-        </Border>
+        <!-- Zero chat window below orb: one-liner status prints cleanly at the side of the screen via SideStatusWindow -->
 
         <!-- Dismissible Error / Subscription Quota Card (only visible on error) -->
         <Border x:Name="ErrorBannerCard"
@@ -669,7 +565,7 @@
 
                 <!-- Quick Toggles -->
                 <WrapPanel Margin="0,0,0,8">
-                    <CheckBox x:Name="ShowShortChatCheck" Content="Short Chat HUD" Foreground="#FF7DF9FF" FontWeight="SemiBold" Margin="0,0,14,4" FontSize="11.5" />
+                    <CheckBox x:Name="ShowShortChatCheck" Content="Side One-Liner Status" Foreground="#FF7DF9FF" FontWeight="SemiBold" Margin="0,0,14,4" FontSize="11.5" />
                     <CheckBox x:Name="VoiceOutputCheck" Content="Spoken Voice Replies (TTS)" Foreground="White" Margin="0,0,14,4" FontSize="11.5" />
                     <CheckBox x:Name="VisibleInObsCheck" Content="Visible in OBS / Recordings" Foreground="White" Margin="0,0,14,4" FontSize="11.5" />
                     <CheckBox x:Name="HeadphonesCheck" Content="Headphones (Whisper Barge-in)" Foreground="White" Margin="0,0,14,4" FontSize="11.5" />

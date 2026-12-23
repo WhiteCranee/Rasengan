@@ -56,10 +56,10 @@ public sealed class JsonSettingsStore : ISettingsStore
                         dirty = true;
                     }
 
-                    // Keep crisp, low-upload-size performance defaults
-                    if (loaded.TargetStreamingDelayMs == 320 || loaded.TargetStreamingDelayMs == 120)
+                    // Keep ultra-snappy STT streaming latency (100ms) for near-instant time-to-action
+                    if (loaded.TargetStreamingDelayMs == 320 || loaded.TargetStreamingDelayMs == 160 || loaded.TargetStreamingDelayMs == 120)
                     {
-                        loaded.TargetStreamingDelayMs = 160;
+                        loaded.TargetStreamingDelayMs = 100;
                         dirty = true;
                     }
 

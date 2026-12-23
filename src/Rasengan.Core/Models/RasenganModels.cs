@@ -292,7 +292,7 @@ public sealed class RasenganSettings
     public bool VoiceOutputEnabled { get; set; } = false; // Silent by default (no TTS sent back); toggle ON anytime
     public bool ShowShortChat { get; set; } = true;
     public bool HandsFreeVoiceEnabled { get; set; } = false; // Continuous listening DISABLED by default
-    public int TargetStreamingDelayMs { get; set; } = 160;
+    public int TargetStreamingDelayMs { get; set; } = 100;
     public int MonitorIndex { get; set; } = 0;
     public int MaxStepsPerTurn { get; set; } = 24;
     public bool RequireApprovalForRiskyActions { get; set; } = false;

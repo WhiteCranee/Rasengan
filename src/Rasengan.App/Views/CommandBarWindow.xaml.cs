@@ -30,23 +30,12 @@ public partial class CommandBarWindow : Window
     private const string MistralApiKeysUrl = "https://console.mistral.ai/api-keys";
 
     // Frozen static brushes eliminate per-status GC allocations and memory creep
-    private static readonly SolidColorBrush BrushErrorRed = FreezeBrush(Color.FromRgb(239, 68, 68));
-    private static readonly SolidColorBrush BrushGuideTeal = FreezeBrush(Color.FromRgb(52, 245, 212));
-    private static readonly SolidColorBrush BrushFlameOrange = FreezeBrush(Color.FromRgb(255, 140, 26));
-    private static readonly SolidColorBrush BrushChakraCyan = FreezeBrush(Color.FromRgb(56, 224, 255));
     private static readonly SolidColorBrush BrushPttBg = FreezeBrush(Color.FromArgb(238, 36, 21, 5));
     private static readonly SolidColorBrush BrushPttBorder = FreezeBrush(Color.FromRgb(245, 158, 11));
     private static readonly SolidColorBrush BrushPttDot = FreezeBrush(Color.FromRgb(251, 191, 36));
     private static readonly SolidColorBrush BrushListenBg = FreezeBrush(Color.FromArgb(238, 5, 35, 27));
     private static readonly SolidColorBrush BrushListenBorder = FreezeBrush(Color.FromRgb(16, 185, 129));
     private static readonly SolidColorBrush BrushListenDot = FreezeBrush(Color.FromRgb(52, 211, 153));
-    private static readonly SolidColorBrush BrushUserBubbleBg = FreezeBrush(Color.FromArgb(195, 23, 35, 56));
-    private static readonly SolidColorBrush BrushAssistantBubbleBg = FreezeBrush(Color.FromArgb(195, 10, 26, 40));
-    private static readonly SolidColorBrush BrushErrorBubbleBg = FreezeBrush(Color.FromArgb(215, 58, 16, 22));
-    private static readonly SolidColorBrush BrushUserLabel = FreezeBrush(Color.FromRgb(148, 163, 184));
-    private static readonly SolidColorBrush BrushAssistantLabel = FreezeBrush(Color.FromRgb(103, 232, 249));
-    private static readonly SolidColorBrush BrushErrorLabel = FreezeBrush(Color.FromRgb(252, 165, 165));
-    private static readonly SolidColorBrush BrushChatText = FreezeBrush(Color.FromRgb(241, 245, 249));
 
     private static SolidColorBrush FreezeBrush(Color c)
     {
@@ -59,7 +48,7 @@ public partial class CommandBarWindow : Window
     private readonly ISecretStore _secretStore;
     private readonly Action _requestExit;
     private readonly StringBuilder _logBuilder = new();
-    private readonly DispatcherTimer _captionFadeTimer;
+    private readonly SideStatusWindow _sideStatusWindow;
     private readonly DispatcherTimer _topmostGuardTimer;
     private bool _listeningPulseRunning;
     private bool _isSetupOrbExpanded;
@@ -86,6 +75,7 @@ public partial class CommandBarWindow : Window
         _orchestrator = orchestrator;
         _secretStore = secretStore;
         _requestExit = requestExit;
+        _sideStatusWindow = new SideStatusWindow();
 
         SourceInitialized += OnSourceInitialized;
         Loaded += OnLoaded;
@@ -93,15 +83,8 @@ public partial class CommandBarWindow : Window
         Deactivated += (_, _) => EnforceOrbAlwaysVisibleAndOnTop(forceTopMost: false);
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
-        _captionFadeTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3.2) };
-        _captionFadeTimer.Tick += (_, _) =>
-        {
-            _captionFadeTimer.Stop();
-            FadeCaption(0.0);
-        };
-
         // Ironclad TopMost & on-screen watchdog: detects Windows 10/11 DWM z-band demotion
-        // (behind Firefox/Discord/Electron/OBS/Video players) and restores the orb instantly with zero focus steal!
+        // (behind Firefox/Discord/Electron/OBS/Video players) and restores the orb & side one-liner with zero focus steal!
         _topmostGuardTimer = new DispatcherTimer(DispatcherPriority.Background)
         {
             Interval = TimeSpan.FromMilliseconds(1200)
@@ -131,6 +114,8 @@ public partial class CommandBarWindow : Window
         }
 
         Win32Interop.SetCaptureExclusion(_hwnd, excludeFromCapture: !_orchestrator.CurrentSettings.VisibleInObs);
+        _sideStatusWindow.SetCaptureExclusion(!_orchestrator.CurrentSettings.VisibleInObs);
+        SyncSideStatusMonitor();
 
         RestoreOrDockTopCenter();
         EnforceOrbAlwaysVisibleAndOnTop(forceTopMost: true);
@@ -189,6 +174,7 @@ public partial class CommandBarWindow : Window
             RasenganSettings updated = _orchestrator.CurrentSettings;
             updated.VisibleInObs = visibleInObs;
             _orchestrator.UpdateSettings(updated);
+            _sideStatusWindow.SetCaptureExclusion(!visibleInObs);
             UpdateWindowClickThroughState();
         });
     }
@@ -201,7 +187,7 @@ public partial class CommandBarWindow : Window
             updated.VoiceOutputEnabled = enabled;
             _orchestrator.UpdateSettings(updated);
             LoadSettingsIntoUi();
-            ShowWhisperCaption(enabled ? "Spoken TTS replies ON" : "Spoken TTS replies OFF (silent chat mode)", persistent: false, shortDuration: true);
+            ShowSideOneLiner(enabled ? "Voice replies ON" : "Voice replies OFF", persistent: false, durationSeconds: 2.5);
         });
     }
 
@@ -215,86 +201,23 @@ public partial class CommandBarWindow : Window
             LoadSettingsIntoUi();
             if (!enabled)
             {
-                ChatInputRow.Visibility = Visibility.Collapsed;
-                ShortChatCard.Visibility = Visibility.Collapsed;
-                UpdateWindowClickThroughState();
+                _sideStatusWindow.HideImmediately();
             }
             else
             {
-                ShowWhisperCaption("Short Chat HUD enabled (Ctrl+Alt+C to type)", persistent: false, shortDuration: true);
+                ShowSideOneLiner("Side status ON", persistent: false, durationSeconds: 2.5);
             }
         });
     }
 
-    public void OpenQuickChatInput()
+    private void SyncSideStatusMonitor()
     {
-        Dispatcher.BeginInvoke(() =>
-        {
-            EnforceOrbAlwaysVisibleAndOnTop(forceTopMost: true);
-            ShortChatCard.Visibility = Visibility.Visible;
-            ShortChatCard.BeginAnimation(OpacityProperty, null);
-            ShortChatCard.Opacity = 1.0;
-            ChatInputRow.Visibility = Visibility.Visible;
-            ChatHotkeyHint.Text = "Esc to close";
-            _captionFadeTimer.Stop();
-            UpdateWindowClickThroughState();
-            Activate();
-            ChatInputBox.Focus();
-            ChatInputBox.CaretIndex = ChatInputBox.Text.Length;
-        });
-    }
-
-    private void CloseQuickChatInput()
-    {
-        ChatInputRow.Visibility = Visibility.Collapsed;
-        ChatHotkeyHint.Text = "Ctrl+Alt+C";
-        UpdateWindowClickThroughState();
-        if (_orchestrator.CurrentPhase is AgentPhase.Idle or AgentPhase.Listening or AgentPhase.PausedByUser)
-        {
-            _captionFadeTimer.Interval = TimeSpan.FromSeconds(12);
-            _captionFadeTimer.Start();
-        }
-    }
-
-    private void OnChatInputTextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
-    {
-        ChatInputPlaceholder.Visibility = string.IsNullOrEmpty(ChatInputBox.Text)
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-    }
-
-    private async void OnChatInputKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
-    {
-        if (e.Key == Key.Enter)
-        {
-            e.Handled = true;
-            await SendQuickChatMessageAsync();
-        }
-        else if (e.Key == Key.Escape)
-        {
-            e.Handled = true;
-            CloseQuickChatInput();
-        }
-    }
-
-    private async void OnSendChatInputClick(object sender, RoutedEventArgs e) =>
-        await SendQuickChatMessageAsync();
-
-    private void OnCloseChatInputClick(object sender, RoutedEventArgs e) =>
-        CloseQuickChatInput();
-
-    private async Task SendQuickChatMessageAsync()
-    {
-        string text = ChatInputBox.Text.Trim();
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            CloseQuickChatInput();
-            return;
-        }
-
-        ChatInputBox.Clear();
-        CloseQuickChatInput();
-        await _orchestrator.SubmitUserPromptAsync(text);
+        IReadOnlyList<MonitorBounds> monitors = _orchestrator.GetAvailableMonitors();
+        RasenganSettings s = _orchestrator.CurrentSettings;
+        MonitorBounds active = monitors.Count > 0 && s.MonitorIndex >= 0 && s.MonitorIndex < monitors.Count
+            ? monitors[s.MonitorIndex]
+            : (monitors.FirstOrDefault(static m => m.IsPrimary) ?? new MonitorBounds(0, "PRIMARY", 0, 0, 1920, 1080, 1.0, true));
+        _sideStatusWindow.SetMonitor(active);
     }
 
     public void SetActivationModeFromTray(VoiceActivationMode mode)
@@ -327,7 +250,6 @@ public partial class CommandBarWindow : Window
 
         bool needsPointerInput = _isRepositionMode ||
                                  _isSetupOrbExpanded ||
-                                 ChatInputRow.Visibility == Visibility.Visible ||
                                  RasenganTokenCore.Visibility == Visibility.Visible ||
                                  SettingsDrawer.Visibility == Visibility.Visible ||
                                  ApprovalCard.Visibility == Visibility.Visible ||
@@ -335,6 +257,7 @@ public partial class CommandBarWindow : Window
 
         Win32Interop.SetClickThrough(_hwnd, clickThrough: !needsPointerInput);
         Win32Interop.SetCaptureExclusion(_hwnd, excludeFromCapture: !_orchestrator.CurrentSettings.VisibleInObs);
+        _sideStatusWindow.SetCaptureExclusion(!_orchestrator.CurrentSettings.VisibleInObs);
     }
 
     public void SummonAndFocus()
@@ -447,6 +370,8 @@ public partial class CommandBarWindow : Window
             Win32Interop.EnsureTopMostNoActivate(_hwnd, force: forceTopMost);
             Win32Interop.SetCaptureExclusion(_hwnd, excludeFromCapture: !_orchestrator.CurrentSettings.VisibleInObs);
         }
+
+        _sideStatusWindow.EnsureTopMostIfVisible();
     }
 
     private void ClampOrbToVisibleDesktop()
@@ -694,14 +619,6 @@ public partial class CommandBarWindow : Window
             RasenganOrb.SetVisualState(status.Phase, status.Mode, status.IsVoiceListening, theme);
             UpdateListeningIndicator(status);
 
-            CaptionDot.Fill = status.Phase is AgentPhase.Error or AgentPhase.AwaitingApproval
-                ? BrushErrorRed
-                : status.Mode == AgentMode.Guide
-                    ? BrushGuideTeal
-                    : string.Equals(theme, "MistralFlame", StringComparison.OrdinalIgnoreCase)
-                        ? BrushFlameOrange
-                        : BrushChakraCyan;
-
             if (!string.IsNullOrWhiteSpace(status.ErrorBanner))
             {
                 ErrorBannerText.Text = status.ErrorBanner;
@@ -710,7 +627,7 @@ public partial class CommandBarWindow : Window
                     : Visibility.Collapsed;
                 ErrorBannerCard.Visibility = Visibility.Visible;
                 UpdateWindowClickThroughState();
-                FadeCaption(0.0);
+                ShowSideOneLiner(status.ErrorBanner, AgentPhase.Error, persistent: false, durationSeconds: 6.0);
                 return;
             }
 
@@ -723,17 +640,16 @@ public partial class CommandBarWindow : Window
                 }
             }
 
-            bool isQuietStandby = (status.Phase is AgentPhase.Listening or AgentPhase.Idle) &&
-                                  (status.Headline.StartsWith("Listening", StringComparison.OrdinalIgnoreCase) ||
-                                   status.Headline.StartsWith("Standby", StringComparison.OrdinalIgnoreCase) ||
-                                   status.Headline.StartsWith("PUSH-TO-TALK", StringComparison.OrdinalIgnoreCase));
+            // Show ONLY crisp active work/final one-liners on the side of the screen (skip noisy standby/listening text!)
+            bool isNoisyStandby = status.Headline.StartsWith("Listening", StringComparison.OrdinalIgnoreCase) ||
+                                  status.Headline.StartsWith("Standby", StringComparison.OrdinalIgnoreCase) ||
+                                  status.Headline.StartsWith("PUSH-TO-TALK", StringComparison.OrdinalIgnoreCase) ||
+                                  status.Headline.StartsWith("Observing", StringComparison.OrdinalIgnoreCase);
 
-            if (!string.IsNullOrWhiteSpace(status.Headline))
+            if (!isNoisyStandby && !string.IsNullOrWhiteSpace(status.Headline))
             {
-                ShowWhisperCaption(
-                    status.Headline,
-                    persistent: status.Phase is AgentPhase.Thinking or AgentPhase.Acting or AgentPhase.AwaitingApproval,
-                    shortDuration: isQuietStandby);
+                bool activeWork = status.Phase is AgentPhase.Thinking or AgentPhase.Acting or AgentPhase.AwaitingApproval;
+                ShowSideOneLiner(status.Headline, status.Phase, persistent: activeWork, durationSeconds: 4.5);
             }
         });
     }
@@ -799,119 +715,42 @@ public partial class CommandBarWindow : Window
 
     private void OnChatMessagePosted(ChatMessageItem item)
     {
+        // Only print Rasengan's short one-liner replies/errors on the side of the screen — never echo user speech in a chat log!
+        if (string.Equals(item.Role, "user", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
         Dispatcher.BeginInvoke(() =>
         {
-            if (!_orchestrator.CurrentSettings.ShowShortChat && ChatInputRow.Visibility != Visibility.Visible)
-            {
-                return;
-            }
-
-            AppendShortChatBubble(item);
-            ShortChatCard.Visibility = Visibility.Visible;
-            FadeCaption(1.0);
-            _captionFadeTimer.Stop();
-
-            if (ChatInputRow.Visibility != Visibility.Visible &&
-                _orchestrator.CurrentPhase is not (AgentPhase.Thinking or AgentPhase.Acting or AgentPhase.AwaitingApproval))
-            {
-                _captionFadeTimer.Interval = TimeSpan.FromSeconds(16);
-                _captionFadeTimer.Start();
-            }
+            AgentPhase phase = string.Equals(item.Role, "error", StringComparison.OrdinalIgnoreCase)
+                ? AgentPhase.Error
+                : _orchestrator.CurrentPhase;
+            ShowSideOneLiner(item.Text, phase, persistent: false, durationSeconds: 5.5);
         });
     }
 
-    private void AppendShortChatBubble(ChatMessageItem item)
+    private void ShowWhisperCaption(string text, bool persistent, bool shortDuration = false) =>
+        ShowSideOneLiner(text, _orchestrator.CurrentPhase, persistent, shortDuration ? 2.6 : 4.8);
+
+    private void ShowSideOneLiner(
+        string text,
+        AgentPhase? phaseOverride = null,
+        bool persistent = false,
+        double durationSeconds = 4.5)
     {
-        string trimmed = (item.Text ?? string.Empty).Trim();
-        if (trimmed.Length == 0)
+        if (!_orchestrator.CurrentSettings.ShowShortChat)
         {
             return;
         }
 
-        if (trimmed.Length > 220)
-        {
-            trimmed = string.Concat(trimmed.AsSpan(0, 219), "…");
-        }
-
-        bool isUser = string.Equals(item.Role, "user", StringComparison.OrdinalIgnoreCase);
-        bool isError = string.Equals(item.Role, "error", StringComparison.OrdinalIgnoreCase);
-
-        var bubble = new System.Windows.Controls.Border
-        {
-            Background = isError ? BrushErrorBubbleBg : (isUser ? BrushUserBubbleBg : BrushAssistantBubbleBg),
-            CornerRadius = new CornerRadius(10),
-            Padding = new Thickness(9, 5, 9, 5),
-            Margin = new Thickness(isUser ? 28 : 0, 2, isUser ? 0 : 12, 2),
-            HorizontalAlignment = isUser ? System.Windows.HorizontalAlignment.Right : System.Windows.HorizontalAlignment.Left
-        };
-
-        var stack = new System.Windows.Controls.StackPanel();
-        stack.Children.Add(new System.Windows.Controls.TextBlock
-        {
-            Text = isError ? "Error" : (isUser ? "You" : "Rasengan"),
-            Foreground = isError ? BrushErrorLabel : (isUser ? BrushUserLabel : BrushAssistantLabel),
-            FontSize = 9.5,
-            FontWeight = FontWeights.Bold,
-            Margin = new Thickness(0, 0, 0, 1)
-        });
-        stack.Children.Add(new System.Windows.Controls.TextBlock
-        {
-            Text = trimmed,
-            Foreground = BrushChatText,
-            FontSize = 11.5,
-            TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 310
-        });
-        bubble.Child = stack;
-
-        ShortChatMessagesPanel.Children.Add(bubble);
-        while (ShortChatMessagesPanel.Children.Count > 5)
-        {
-            ShortChatMessagesPanel.Children.RemoveAt(0);
-        }
-
-        ShortChatScrollViewer.ScrollToEnd();
-    }
-
-    private void ShowWhisperCaption(string text, bool persistent, bool shortDuration = false)
-    {
-        if (!_orchestrator.CurrentSettings.ShowShortChat && ChatInputRow.Visibility != Visibility.Visible)
-        {
-            return;
-        }
-
-        CaptionText.Text = text;
-        ShortChatCard.Visibility = Visibility.Visible;
-        FadeCaption(1.0);
-        _captionFadeTimer.Stop();
-
-        if (!persistent && ChatInputRow.Visibility != Visibility.Visible)
-        {
-            _captionFadeTimer.Interval = TimeSpan.FromSeconds(shortDuration ? 3.5 : 14.0);
-            _captionFadeTimer.Start();
-        }
-    }
-
-    private void FadeCaption(double targetOpacity)
-    {
-        if (targetOpacity <= 0.01 && ChatInputRow.Visibility == Visibility.Visible)
-        {
-            return;
-        }
-
-        var anim = new DoubleAnimation(targetOpacity, TimeSpan.FromMilliseconds(200));
-        if (targetOpacity <= 0.01)
-        {
-            anim.Completed += (_, _) =>
-            {
-                if (ShortChatCard.Opacity <= 0.02 && ChatInputRow.Visibility != Visibility.Visible)
-                {
-                    ShortChatCard.Visibility = Visibility.Collapsed;
-                }
-            };
-        }
-
-        ShortChatCard.BeginAnimation(OpacityProperty, anim);
+        SyncSideStatusMonitor();
+        _sideStatusWindow.ShowOneLiner(
+            text,
+            phaseOverride ?? _orchestrator.CurrentPhase,
+            _orchestrator.CurrentSettings.OrbTheme,
+            persistent,
+            durationSeconds);
     }
 
     private void OnApprovalChanged(ApprovalRequest? request)
@@ -1514,6 +1353,11 @@ public partial class CommandBarWindow : Window
         string? enteredKey = string.IsNullOrWhiteSpace(ApiKeyBox.Password) ? null : ApiKeyBox.Password;
         bool hadApiKeyBefore = !string.IsNullOrWhiteSpace(_secretStore.LoadApiKey());
         _orchestrator.UpdateSettings(updated, enteredKey);
+        SyncSideStatusMonitor();
+        if (!updated.ShowShortChat)
+        {
+            _sideStatusWindow.HideImmediately();
+        }
         RasenganOrb.SetVisualState(_orchestrator.CurrentPhase, updated.Mode, _orchestrator.IsVoiceListening, updated.OrbTheme);
         ApiKeyBox.Clear();
         SettingsDrawer.Visibility = Visibility.Collapsed;
@@ -1542,7 +1386,8 @@ public partial class CommandBarWindow : Window
         _topmostGuardTimer.Stop();
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         RasenganOrb.StopAnimation();
-        _captionFadeTimer.Stop();
+        _sideStatusWindow.PrepareForClose();
+        _sideStatusWindow.Close();
         _orchestrator.StatusChanged -= OnStatusChanged;
         _orchestrator.ApprovalChanged -= OnApprovalChanged;
         _orchestrator.UsageChanged -= OnUsageChanged;

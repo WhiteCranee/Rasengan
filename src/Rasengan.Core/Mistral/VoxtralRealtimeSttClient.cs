@@ -180,10 +180,10 @@ public sealed class VoxtralRealtimeSttClient : IVoxtralSttClient
                 ["turn_detection"] = new JsonObject
                 {
                     ["start_threshold"] = 0.50,
-                    ["eager_end_threshold"] = 0.50,
-                    ["end_threshold"] = 0.30,
-                    ["min_silence_ms"] = 420,
-                    ["end_timeout_ms"] = 2200
+                    ["eager_end_threshold"] = 0.62,
+                    ["end_threshold"] = 0.35,
+                    ["min_silence_ms"] = 260,
+                    ["end_timeout_ms"] = 1400
                 }
             }
         };
@@ -196,7 +196,7 @@ public sealed class VoxtralRealtimeSttClient : IVoxtralSttClient
         return $"{{\"type\":\"input_audio.append\",\"audio\":\"{b64}\"}}";
     }
 
-    public void ProcessServerEventJson(string json, int turnEndDrainMs = 150)
+    public void ProcessServerEventJson(string json, int turnEndDrainMs = 55)
     {
         if (string.IsNullOrWhiteSpace(json))
         {

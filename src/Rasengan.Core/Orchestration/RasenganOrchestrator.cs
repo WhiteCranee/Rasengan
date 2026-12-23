@@ -55,6 +55,13 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
     private ulong _lastSentFrameHash;
     private ulong _lastSentUiFingerprint;
     private int _hotRefreshInFlight;
+    private DateTimeOffset _lastBackgroundRefreshUtc = DateTimeOffset.MinValue;
+    private CancellationTokenSource? _speculativeDebounceCts;
+    private string? _speculativePrompt;
+    private DateTimeOffset _speculativeStartedUtc = DateTimeOffset.MinValue;
+    private string? _earlyLocalReflexPrompt;
+    private DateTimeOffset _earlyLocalReflexAtUtc = DateTimeOffset.MinValue;
+    private string? _lastPreAimedElementName;
     private IVoxtralTtsStreamSession? _prewarmedTtsSession;
     private string? _prewarmedTtsVoice;
     private CancellationTokenSource? _prewarmedTtsCts;
@@ -898,10 +905,16 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
     private void OnSttSpeechStarted()
     {
         CancelActivationTimeout();
+        CancelPendingSpeculativeDebounce();
         _lastVoiceActivityUtc = DateTimeOffset.UtcNow;
-        // Only pre-capture screen AFTER explicit activation (never before wake trigger!)
-        if (_isActivatedSession)
+        _speculativePrompt = null;
+        _earlyLocalReflexPrompt = null;
+        _lastPreAimedElementName = null;
+
+        // Pre-capture screen & UIA immediately when user starts speaking (ONLY after explicit activation or Continuous mode!)
+        if (_isActivatedSession || _settings.ActivationMode == VoiceActivationMode.Continuous)
         {
+            _lastBackgroundRefreshUtc = DateTimeOffset.UtcNow;
             TriggerBackgroundPerceptionRefresh();
         }
 
@@ -909,7 +922,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         {
             InterruptSpeechOutputOnly();
         }
-        PublishStatus(_phase, "Hearing you…");
+        PublishStatus(_phase, string.Empty);
     }
 
     private void OnSttTranscriptDelta(string partialText)
@@ -917,12 +930,76 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         CancelActivationTimeout();
         _lastVoiceActivityUtc = DateTimeOffset.UtcNow;
         _liveTranscript = partialText;
-        PublishStatus(_phase, partialText);
+        // Keep side one-liner clean (do not spam raw partial speech transcripts onto the side of the screen)
+        PublishStatus(_phase, string.Empty);
+
+        if (string.IsNullOrWhiteSpace(partialText))
+        {
+            return;
+        }
+
+        // Continuously keep screen frame + UIA marks hot while user is speaking (zero capture wait when ready!)
+        if ((_isActivatedSession || _settings.ActivationMode == VoiceActivationMode.Continuous) &&
+            (DateTimeOffset.UtcNow - _lastBackgroundRefreshUtc).TotalMilliseconds >= 650)
+        {
+            _lastBackgroundRefreshUtc = DateTimeOffset.UtcNow;
+            TriggerBackgroundPerceptionRefresh();
+        }
+
+        string trimmed = partialText.Trim();
+        string lowerClean = trimmed.ToLowerInvariant().TrimEnd('.', '!', '?', ',');
+
+        // Instant mid-speech Emergency Stop (0ms wait for sentence end!)
+        if (_phase is AgentPhase.Thinking or AgentPhase.Acting &&
+            lowerClean is "stop" or "cancel" or "abort" or "arrête" or "arrete" or "stoppe")
+        {
+            CancelPendingSpeculativeDebounce();
+            _earlyLocalReflexPrompt = lowerClean;
+            _earlyLocalReflexAtUtc = DateTimeOffset.UtcNow;
+            EmergencyStop("Stopped");
+            return;
+        }
+
+        // Do not speculatively act while holding Push-to-Talk key or answering a risk approval prompt
+        if (_isPushToTalkActive || _pendingApproval is not null || _settings.Mode != AgentMode.Act)
+        {
+            return;
+        }
+
+        // Layer 2: Real-time cursor pre-aiming while you speak! If you mention a visible button ("click Post",
+        // "press Pencil", "open Follow"), [MISTRAL]'s cursor immediately locks onto it in real time (0 API tokens!).
+        TryPreAimCursorFromPartialSpeech(trimmed);
+
+        // Layer 3: Continuous mid-speech preparedness & speculative early launch ONLY when intent is crystal-clear!
+        UiSnapshot? hotSnap;
+        lock (_hotCacheLock)
+        {
+            hotSnap = _hotSnapshot;
+        }
+
+        // Check fast standalone local reflexes first (brief 180ms stability window so we don't cut off longer sentences)
+        if (IsInstantLocalReflexCommand(lowerClean))
+        {
+            ScheduleSpeculativeTrigger(trimmed, delayMs: 180, isLocalReflex: true);
+            return;
+        }
+
+        if (IsCrystalClearActionableIntent(trimmed, hotSnap, out bool highConfidenceImmediate))
+        {
+            // If exact visible UI target matched (e.g. "Click Post", "Click Pencil") or sentence ended with punctuation,
+            // launch Mistral IMMEDIATELY (60ms coalesce) instead of waiting 400-700ms for end-of-speech silence!
+            ScheduleSpeculativeTrigger(trimmed, delayMs: highConfidenceImmediate ? 60 : 230, isLocalReflex: false);
+        }
+        else
+        {
+            CancelPendingSpeculativeDebounce();
+        }
     }
 
     private void OnSttTranscriptCompleted(string finalText)
     {
         CancelActivationTimeout();
+        CancelPendingSpeculativeDebounce();
         _lastVoiceActivityUtc = DateTimeOffset.UtcNow;
 
         // Ignore punctuation-only / ambient click glitches so they never burn an API turn
@@ -946,9 +1023,19 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         }
 
         string lower = finalText.Trim().ToLowerInvariant().TrimEnd('.', '!', '?');
+
+        // Deduplicate if this exact local reflex already fired mid-speech (<4s ago)
+        if (_earlyLocalReflexPrompt is not null &&
+            (DateTimeOffset.UtcNow - _earlyLocalReflexAtUtc).TotalSeconds < 4.5 &&
+            IsSpeculativeCoveredByFinal(_earlyLocalReflexPrompt, finalText))
+        {
+            _earlyLocalReflexPrompt = null;
+            return;
+        }
+
         if (lower is "stop" or "cancel" or "abort" or "arrête" or "arrete" or "stoppe" or "pause" or "sleep" or "standby")
         {
-            EmergencyStop("Stopped by voice");
+            EmergencyStop("Stopped");
             return;
         }
 
@@ -961,24 +1048,36 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         if (lower is "guide mode" or "switch to guide mode" or "mode guide")
         {
             SetMode(AgentMode.Guide);
-            if (_settings.ActivationMode != VoiceActivationMode.Continuous) _ = ArmStandbyAsync("Guide mode — back in standby");
+            if (_settings.ActivationMode != VoiceActivationMode.Continuous) _ = ArmStandbyAsync("Guide mode");
             return;
         }
 
         if (lower is "act mode" or "switch to act mode" or "mode act" or "control mode")
         {
             SetMode(AgentMode.Act);
-            if (_settings.ActivationMode != VoiceActivationMode.Continuous) _ = ArmStandbyAsync("Act mode — back in standby");
+            if (_settings.ActivationMode != VoiceActivationMode.Continuous) _ = ArmStandbyAsync("Act mode");
             return;
         }
 
         if (lower is "clear screen" or "clear overlays" or "clear annotations")
         {
             _overlay.ClearAnnotations();
-            if (_settings.ActivationMode != VoiceActivationMode.Continuous) _ = ArmStandbyAsync("Cleared — back in standby");
+            if (_settings.ActivationMode != VoiceActivationMode.Continuous) _ = ArmStandbyAsync("Cleared");
             else PublishStatus(_phase, "Cleared");
             return;
         }
+
+        // Deduplicate if our speculative mid-speech Mistral turn ALREADY launched (or just finished) for this exact intent!
+        if (_speculativePrompt is not null &&
+            (DateTimeOffset.UtcNow - _speculativeStartedUtc).TotalSeconds < 8.0 &&
+            IsSpeculativeCoveredByFinal(_speculativePrompt, finalText))
+        {
+            ActivityLogged?.Invoke($"Speculative mid-speech turn matched final transcript cleanly (0ms wait!).");
+            _speculativePrompt = null;
+            return;
+        }
+
+        _speculativePrompt = null;
 
         // Ultra-fast <5ms local OS reflex fast-path (zero cloud round-trip!)
         if (_settings.Mode == AgentMode.Act && TryExecuteLocalFastPath(lower))
@@ -987,6 +1086,319 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         }
 
         _ = SubmitUserPromptAsync(finalText);
+    }
+
+    private void CancelPendingSpeculativeDebounce()
+    {
+        lock (_stateLock)
+        {
+            _speculativeDebounceCts?.Cancel();
+            _speculativeDebounceCts?.Dispose();
+            _speculativeDebounceCts = null;
+        }
+    }
+
+    private void ScheduleSpeculativeTrigger(string candidateText, int delayMs, bool isLocalReflex)
+    {
+        CancelPendingSpeculativeDebounce();
+
+        // Don't re-fire if we already launched this exact speculative intent in the current turn
+        if (!isLocalReflex &&
+            _speculativePrompt is not null &&
+            (DateTimeOffset.UtcNow - _speculativeStartedUtc).TotalSeconds < 6.0 &&
+            IsSpeculativeCoveredByFinal(_speculativePrompt, candidateText))
+        {
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        lock (_stateLock)
+        {
+            _speculativeDebounceCts = cts;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (delayMs > 0)
+                {
+                    await Task.Delay(delayMs, cts.Token).ConfigureAwait(false);
+                }
+
+                if (cts.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                // Ensure partial transcript didn't change while waiting
+                if (!string.Equals(_liveTranscript.Trim(), candidateText, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                if (isLocalReflex)
+                {
+                    string norm = candidateText.Trim().ToLowerInvariant().TrimEnd('.', '!', '?');
+                    if (TryExecuteLocalFastPath(norm))
+                    {
+                        _earlyLocalReflexPrompt = candidateText;
+                        _earlyLocalReflexAtUtc = DateTimeOffset.UtcNow;
+                        ActivityLogged?.Invoke($"Early mid-speech reflex: \"{candidateText}\"");
+                    }
+
+                    return;
+                }
+
+                // Don't preempt an already-running Mistral turn mid-flight unless user finishes speaking a genuinely new command
+                if (_phase is AgentPhase.Thinking or AgentPhase.Acting)
+                {
+                    return;
+                }
+
+                _speculativePrompt = candidateText;
+                _speculativeStartedUtc = DateTimeOffset.UtcNow;
+                ActivityLogged?.Invoke($"Early mid-speech launch (clear intent): \"{candidateText}\"");
+                await SubmitUserPromptAsync(candidateText).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        });
+    }
+
+    private void TryPreAimCursorFromPartialSpeech(string partialText)
+    {
+        if (!_settings.ShowAgentCursor)
+        {
+            return;
+        }
+
+        UiSnapshot? snap;
+        lock (_hotCacheLock)
+        {
+            snap = _hotSnapshot;
+        }
+
+        if (snap is null || snap.Elements.Count == 0)
+        {
+            return;
+        }
+
+        string? targetHint = ExtractTargetNounAfterActionVerb(partialText);
+        if (string.IsNullOrWhiteSpace(targetHint) || targetHint.Length < 3)
+        {
+            return;
+        }
+
+        UiElementNode? match = FindBestHotElementForHint(snap, targetHint);
+        if (match is null || string.Equals(match.Name, _lastPreAimedElementName, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        _lastPreAimedElementName = match.Name;
+        int px = Math.Clamp(match.CenterX, _activeMonitor.Left, _activeMonitor.Left + Math.Max(0, _activeMonitor.Width - 1));
+        int py = Math.Clamp(match.CenterY, _activeMonitor.Top, _activeMonitor.Top + Math.Max(0, _activeMonitor.Height - 1));
+        _overlay.SetAgentCursor(px, py, true);
+        _ = _input.MoveMouseAsync(px, py, smoothGlide: false, CancellationToken.None);
+    }
+
+    public static bool IsCrystalClearActionableIntent(string partialText, UiSnapshot? hotSnap, out bool highConfidenceImmediate)
+    {
+        highConfidenceImmediate = false;
+        if (string.IsNullOrWhiteSpace(partialText))
+        {
+            return false;
+        }
+
+        string trimmed = partialText.Trim();
+        bool hasTerminalPunctuation = trimmed.EndsWith('.') || trimmed.EndsWith('!') || trimmed.EndsWith('?');
+        string clean = trimmed.TrimEnd('.', '!', '?', ',').Trim();
+        if (clean.Length < 7)
+        {
+            return false;
+        }
+
+        string[] words = clean.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length < 2)
+        {
+            return false;
+        }
+
+        string lastWord = words[^1].ToLowerInvariant();
+        if (IsDanglingTrailingWord(lastWord))
+        {
+            return false;
+        }
+
+        // Check if partial explicitly targets a visible button/control on screen right now (e.g. "click Post", "click Pencil", "press Reply")
+        string? targetHint = ExtractTargetNounAfterActionVerb(clean);
+        if (!string.IsNullOrWhiteSpace(targetHint) && hotSnap is not null && FindBestHotElementForHint(hotSnap, targetHint) is not null)
+        {
+            highConfidenceImmediate = true;
+            return true;
+        }
+
+        // Require an explicit clear action verb + at least 3 words (or 4+ words without punctuation) so we NEVER misfire on fragments
+        bool startsWithActionVerb = HasLeadingActionIntent(words);
+        if (!startsWithActionVerb)
+        {
+            return false;
+        }
+
+        if (hasTerminalPunctuation && words.Length >= 3)
+        {
+            highConfidenceImmediate = true;
+            return true;
+        }
+
+        return words.Length >= 4;
+    }
+
+    public static bool IsSpeculativeCoveredByFinal(string speculative, string finalText)
+    {
+        static string[] Tokenize(string s)
+        {
+            var sb = new StringBuilder(s.Length);
+            foreach (char c in s.ToLowerInvariant())
+            {
+                sb.Append(char.IsLetterOrDigit(c) ? c : ' ');
+            }
+
+            return sb.ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        }
+
+        string[] specWords = Tokenize(speculative);
+        string[] finalWords = Tokenize(finalText);
+        if (specWords.Length == 0 || finalWords.Length < specWords.Length)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < specWords.Length; i++)
+        {
+            if (!string.Equals(specWords[i], finalWords[i], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        if (finalWords.Length == specWords.Length)
+        {
+            return true;
+        }
+
+        // Allow up to 2 trailing polite/filler words (e.g. "please", "now", "bro", "man", "thanks")
+        int extra = finalWords.Length - specWords.Length;
+        if (extra > 2)
+        {
+            return false;
+        }
+
+        for (int i = specWords.Length; i < finalWords.Length; i++)
+        {
+            if (finalWords[i] is not ("please" or "now" or "bro" or "man" or "thanks" or "thank" or "you" or "bitte" or "ok" or "okay"))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsInstantLocalReflexCommand(string lowerClean) =>
+        lowerClean is "scroll down" or "scroll down please" or "scroll up" or "scroll up please"
+            or "go back" or "navigate back" or "go forward"
+            or "new tab" or "open new tab" or "close tab" or "close this tab" or "reopen tab"
+            or "refresh" or "reload" or "reload page"
+            or "copy" or "copy that" or "paste" or "paste it"
+            or "undo" or "undo that" or "select all" or "press enter" or "switch window" or "alt tab";
+
+    private static bool IsDanglingTrailingWord(string word) =>
+        word is "the" or "a" or "an" or "to" or "on" or "in" or "at" or "and" or "or" or "but"
+            or "with" or "for" or "of" or "into" or "from" or "that" or "this" or "my" or "your"
+            or "our" or "then" or "after" or "before" or "like" or "uh" or "um" or "so" or "if" or "when";
+
+    private static bool HasLeadingActionIntent(string[] words)
+    {
+        for (int i = 0; i < Math.Min(words.Length, 3); i++)
+        {
+            string w = words[i].ToLowerInvariant();
+            if (w is "click" or "press" or "tap" or "hit" or "open" or "close" or "switch" or "focus"
+                or "type" or "write" or "search" or "scroll" or "draw" or "paint" or "delete" or "remove"
+                or "like" or "post" or "reply" or "follow" or "save" or "refresh" or "zoom" or "minimize"
+                or "maximize" or "select" or "clear" or "go" or "show" or "check")
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string? ExtractTargetNounAfterActionVerb(string text)
+    {
+        string[] words = text.TrimEnd('.', '!', '?', ',').Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < words.Length - 1; i++)
+        {
+            string w = words[i].ToLowerInvariant();
+            if (w is "click" or "press" or "tap" or "hit" or "select" or "open" or "focus")
+            {
+                int start = i + 1;
+                if (start < words.Length && words[start].ToLowerInvariant() is "on" or "the" or "button")
+                {
+                    start++;
+                }
+
+                if (start < words.Length && words[start].ToLowerInvariant() is "the" or "a")
+                {
+                    start++;
+                }
+
+                if (start >= words.Length)
+                {
+                    return null;
+                }
+
+                int take = Math.Min(2, words.Length - start);
+                string candidate = string.Join(' ', words, start, take).Trim().TrimEnd('.', '!', '?', ',');
+                if (candidate.EndsWith(" button", StringComparison.OrdinalIgnoreCase))
+                {
+                    candidate = candidate[..^7].Trim();
+                }
+
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    private static UiElementNode? FindBestHotElementForHint(UiSnapshot snap, string hint)
+    {
+        string h = hint.Trim().ToLowerInvariant();
+        if (h.Length < 3)
+        {
+            return null;
+        }
+
+        UiElementNode? startsMatch = null;
+        foreach (UiElementNode el in snap.Elements)
+        {
+            string name = el.Name.Trim().ToLowerInvariant();
+            if (name == h)
+            {
+                return el;
+            }
+
+            if (startsMatch is null && name.StartsWith(h + " ", StringComparison.Ordinal))
+            {
+                startsMatch = el;
+            }
+        }
+
+        return startsMatch;
     }
 
     private bool TryExecuteLocalFastPath(string normalizedCommand)
@@ -2718,6 +3130,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         CancelActivationTimeout();
+        CancelPendingSpeculativeDebounce();
         CancelActiveTurnAndAudio();
         _audio.MicrophoneAudioReady -= OnMicrophoneAudioReady;
         _audio.PlaybackLevelChanged -= OnPlaybackLevelChanged;

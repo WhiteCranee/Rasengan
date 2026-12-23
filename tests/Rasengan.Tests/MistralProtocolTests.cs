@@ -100,7 +100,7 @@ public sealed class MistralProtocolTests
         Assert.Contains("\"pcm_s16le\"", updateJson);
         Assert.Contains("16000", updateJson);
         Assert.Contains("\"turn_detection\"", updateJson);
-        Assert.Contains("\"min_silence_ms\":420", updateJson);
+        Assert.Contains("\"min_silence_ms\":260", updateJson);
 
         var stt = new VoxtralRealtimeSttClient();
         bool started = false;
