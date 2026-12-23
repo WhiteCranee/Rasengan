@@ -40,6 +40,11 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        // Critical for Windows 10/11 AllowsTransparency layered windows on NVIDIA/AMD GPUs:
+        // Avoids D3D9Ex GPU->CPU readback stalls, G-Sync/MPO desktop flicker, and ~240MB GPU driver overhead!
+        // (DXGI Desktop Duplication in DxgiScreenCapturer still runs hardware-accelerated independently.)
+        System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+
         base.OnStartup(e);
 
         _singleInstanceMutex = new Mutex(true, "Global\\Rasengan_SingleInstance_v1", out bool isFirst);
