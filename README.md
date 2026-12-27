@@ -12,7 +12,7 @@
 
 *One zero-clip, voice-morphing Rasengan orb. Two independent cursors. Apple-minimal floating answers. Local offline `"activate"` wake word. Zero pre-trigger recording or screenshots.*
 
-**[⬇️ Download Latest Windows Release (`Rasengan-v1.0.0-win-x64.zip`)](https://github.com/WhiteCranee/Rasengan/releases/latest)**
+**[⬇️ Download Latest Windows Release (`Rasengan-v1.1.0-win-x64.zip`)](https://github.com/WhiteCranee/Rasengan/releases/latest)**
 
 </div>
 
@@ -20,7 +20,7 @@
 
 ## ⚡ 10-Second Setup (No SDK Required)
 
-1. **[Download `Rasengan-v1.0.0-win-x64.zip`](https://github.com/WhiteCranee/Rasengan/releases/latest)**, extract it anywhere, and double-click **`Rasengan.exe`**.
+1. **[Download `Rasengan-v1.1.0-win-x64.zip`](https://github.com/WhiteCranee/Rasengan/releases/latest)**, extract it anywhere, and double-click **`Rasengan.exe`**.
 2. **The Rasengan orb expands into a glowing Setup Sphere** right at the top-center of your screen:
    - Click **`1. Get API Key at Mistral ↗`** → opens [console.mistral.ai/api-keys](https://console.mistral.ai/api-keys) (sign in → **Create new key** → **Copy**).
    - Click **`Paste & Go`** *(or paste/type your key and press **Enter**)*.
