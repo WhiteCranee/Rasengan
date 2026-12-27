@@ -231,4 +231,38 @@ public sealed class MistralProtocolTests
         Assert.Equal(code, ex!.ErrorCode);
         Assert.Contains(expectedPhrase, ex.UserFriendlyMessage, StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public void MultiProviderSupport_DetectsEndpoints_OmitsReasoningEffortOffMistral_AndParsesLookTool()
+    {
+        Assert.True(MistralVisionAgentClient.IsLocalEndpoint("http://127.0.0.1:11434"));
+        Assert.True(MistralVisionAgentClient.IsLocalEndpoint("http://localhost:1234/v1"));
+        Assert.False(MistralVisionAgentClient.IsLocalEndpoint("https://openrouter.ai/api"));
+
+        Assert.True(MistralVisionAgentClient.IsMistralEndpoint("https://api.mistral.ai"));
+        Assert.False(MistralVisionAgentClient.IsMistralEndpoint("https://api.openai.com"));
+
+        (string orUrl, string orModel) = RasenganSettings.GetProviderPresetDefaults("OpenRouter");
+        Assert.Equal("https://openrouter.ai/api", orUrl);
+        Assert.False(string.IsNullOrWhiteSpace(orModel));
+
+        (string ollamaUrl, _) = RasenganSettings.GetProviderPresetDefaults("Ollama");
+        Assert.Contains("11434", ollamaUrl);
+
+        JsonObject offMistralPayload = MistralVisionAgentClient.BuildChatRequestPayload(
+            "mistral-5-flash",
+            AgentMode.Act,
+            [new MistralMessage("user", "Hello")],
+            stream: true,
+            reasoningEffort: "low",
+            out _,
+            allowReasoningEffort: false);
+        Assert.Null(offMistralPayload["reasoning_effort"]);
+        Assert.NotNull(offMistralPayload["temperature"]);
+
+        AgentAction? lookAction = MistralVisionAgentClient.ParseToolCall("lk1", "look", """{"reason":"Check button color"}""");
+        Assert.NotNull(lookAction);
+        Assert.Equal(ActionKind.Look, lookAction!.Kind);
+        Assert.Equal("look", MistralVisionAgentClient.ToolNameForKind(ActionKind.Look));
+    }
 }

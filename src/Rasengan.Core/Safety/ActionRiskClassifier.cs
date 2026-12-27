@@ -30,12 +30,21 @@ public sealed partial class ActionRiskClassifier
         RegexOptions.Compiled)]
     private static partial Regex DestructiveCommandRegex();
 
+    [GeneratedRegex(@"(?i)\b(close|exit|quit|shut\s*down|kill|dismiss|bye|alt\s*\+?\s*f4)\b", RegexOptions.Compiled)]
+    private static partial Regex UserRequestedCloseRegex();
+
+    private static readonly HashSet<string> WindowCloseControlNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "close", "close window", "close application", "close button", "close app"
+    };
+
     public RiskAssessment Assess(
         AgentAction action,
         AgentMode mode,
         UiSnapshot snapshot,
         UiElementNode? resolvedElement,
-        bool requireApprovalForRiskyActions)
+        bool requireApprovalForRiskyActions,
+        string? userPrompt = null)
     {
         if (IsReadOnlyOrVisualAction(action.Kind))
         {
@@ -48,6 +57,16 @@ public sealed partial class ActionRiskClassifier
                 RiskLevel.Blocked,
                 "GuideMode",
                 "Mouse and keyboard input is disabled in Guide mode.");
+        }
+
+        // Always-on Accidental Window-Close Guard: never click a window's Close (X) frame button
+        // or send Alt+F4 unless the user actually asked to close/exit/quit!
+        if (IsAccidentalWindowClose(action, resolvedElement, userPrompt))
+        {
+            return new RiskAssessment(
+                RiskLevel.Blocked,
+                "AccidentalWindowClose",
+                $"Blocked accidental close of '{snapshot.ActiveWindowTitle}' because the user did not ask to close the window.");
         }
 
         if (!requireApprovalForRiskyActions)
@@ -77,8 +96,63 @@ public sealed partial class ActionRiskClassifier
         kind is ActionKind.Annotate
             or ActionKind.ClearAnnotations
             or ActionKind.ZoomRegion
+            or ActionKind.Look
             or ActionKind.Wait
             or ActionKind.Done;
+
+    public static bool IsAccidentalWindowClose(
+        AgentAction action,
+        UiElementNode? resolvedElement,
+        string? userPrompt)
+    {
+        if (!string.IsNullOrWhiteSpace(userPrompt) && UserRequestedCloseRegex().IsMatch(userPrompt))
+        {
+            return false;
+        }
+
+        if (action.Kind == ActionKind.PressHotkey && action.Keys is { Count: >= 2 })
+        {
+            bool hasAlt = false;
+            bool hasF4 = false;
+            for (int i = 0; i < action.Keys.Count; i++)
+            {
+                string k = action.Keys[i].Trim().ToLowerInvariant();
+                if (k is "alt" or "lalt" or "ralt" or "menu") hasAlt = true;
+                else if (k == "f4") hasF4 = true;
+            }
+
+            if (hasAlt && hasF4)
+            {
+                return true;
+            }
+        }
+
+        if (action.Kind is ActionKind.Click or ActionKind.DoubleClick)
+        {
+            if (resolvedElement is not null)
+            {
+                string name = resolvedElement.Name.Trim();
+                string autoId = resolvedElement.AutomationId.Trim();
+                bool isWindowCloseButton =
+                    resolvedElement.ControlType.Equals("Button", StringComparison.OrdinalIgnoreCase) &&
+                    (WindowCloseControlNames.Contains(name) ||
+                     autoId.Equals("Close", StringComparison.OrdinalIgnoreCase) ||
+                     autoId.Equals("CloseButton", StringComparison.OrdinalIgnoreCase));
+
+                if (isWindowCloseButton)
+                {
+                    return true;
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(action.TargetText) &&
+                     WindowCloseControlNames.Contains(action.TargetText.Trim()))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private static RiskAssessment AssessClick(AgentAction action, UiElementNode? element)
     {

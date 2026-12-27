@@ -38,6 +38,7 @@ public partial class CommandBarWindow : Window
     private readonly DispatcherTimer _topmostGuardTimer;
     private bool _isSetupOrbExpanded;
     private bool _syncingWakeUi;
+    private bool _syncingProviderUi;
     private bool _isExiting;
 
     private IReadOnlyList<MonitorBounds> _monitors = Array.Empty<MonitorBounds>();
@@ -111,7 +112,9 @@ public partial class CommandBarWindow : Window
         RasenganOrb.SetVisualState(_orchestrator.CurrentPhase, s.Mode, isVoiceListening: false, s.OrbTheme);
         RasenganOrb.StartAnimation();
 
-        if (string.IsNullOrWhiteSpace(_secretStore.LoadApiKey()))
+        bool needsApiKey = string.IsNullOrWhiteSpace(_secretStore.LoadApiKey()) &&
+                           !Rasengan.Core.Mistral.MistralVisionAgentClient.IsLocalEndpoint(s.ApiBaseUrl);
+        if (needsApiKey)
         {
             OpenOnboardingGuide();
         }
@@ -527,13 +530,27 @@ public partial class CommandBarWindow : Window
         RasenganSettings s = _orchestrator.CurrentSettings;
         _monitors = _orchestrator.GetAvailableMonitors();
 
-        ModeCombo.ItemsSource = new[] { AgentMode.Act, AgentMode.Guide };
-        ModeCombo.SelectedItem = s.Mode;
+        _syncingProviderUi = true;
+        try
+        {
+            ProviderPresetCombo.ItemsSource = RasenganSettings.AvailableProviderPresets;
+            ProviderPresetCombo.SelectedItem = RasenganSettings.AvailableProviderPresets.Contains(s.ProviderPreset)
+                ? s.ProviderPreset
+                : "Mistral";
+            ApiBaseUrlBox.Text = string.IsNullOrWhiteSpace(s.ApiBaseUrl) ? "https://api.mistral.ai" : s.ApiBaseUrl;
 
-        VisionModelCombo.ItemsSource = RasenganSettings.AvailableVisionModels;
-        VisionModelCombo.SelectedItem = RasenganSettings.AvailableVisionModels.Contains(s.VisionModel)
-            ? s.VisionModel
-            : RasenganSettings.AvailableVisionModels[0];
+            ModeCombo.ItemsSource = new[] { AgentMode.Act, AgentMode.Guide };
+            ModeCombo.SelectedItem = s.Mode;
+
+            VisionModelCombo.ItemsSource = RasenganSettings.AvailableVisionModels;
+            VisionModelCombo.Text = string.IsNullOrWhiteSpace(s.VisionModel)
+                ? RasenganSettings.AvailableVisionModels[0]
+                : s.VisionModel;
+        }
+        finally
+        {
+            _syncingProviderUi = false;
+        }
 
         ReasoningEffortCombo.ItemsSource = new[] { "low", "high" };
         ReasoningEffortCombo.SelectedItem = string.Equals(s.ReasoningEffort, "high", StringComparison.OrdinalIgnoreCase)
@@ -571,6 +588,8 @@ public partial class CommandBarWindow : Window
 
         SubOnlyCheck.IsChecked = s.SubscriptionOnlyMode;
         MonthlyTokenCapBox.Text = s.LocalMonthlyTokenCap.ToString();
+        SmartTextFirstCheck.IsChecked = s.SmartTextFirstVision;
+        VerifyBeforeDoneCheck.IsChecked = s.VerifyActionsBeforeDone;
         ShowShortChatCheck.IsChecked = s.ShowShortChat;
         VoiceOutputCheck.IsChecked = s.VoiceOutputEnabled;
         VisibleInObsCheck.IsChecked = s.VisibleInObs;
@@ -1177,16 +1196,38 @@ public partial class CommandBarWindow : Window
     private void OnResetUsageClick(object sender, RoutedEventArgs e) =>
         _orchestrator.ResetLocalUsageCounters();
 
+    private void OnProviderPresetChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (_syncingProviderUi || ProviderPresetCombo.SelectedItem is not string preset)
+        {
+            return;
+        }
+
+        if (string.Equals(preset, "Custom", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        (string baseUrl, string defaultModel) = RasenganSettings.GetProviderPresetDefaults(preset);
+        ApiBaseUrlBox.Text = baseUrl;
+        VisionModelCombo.Text = defaultModel;
+    }
+
     private async void OnTestConnectionClick(object sender, RoutedEventArgs e)
     {
         TestConnectionBtn.IsEnabled = false;
-        ConnectionTestResultText.Text = "Testing Mistral connection…";
+        string testBaseUrl = ApiBaseUrlBox.Text.Trim();
+        string testModel = VisionModelCombo.Text.Trim();
+        ConnectionTestResultText.Text = "Testing provider connection…";
         ConnectionTestResultText.Foreground = new SolidColorBrush(Color.FromRgb(56, 224, 255));
 
         try
         {
             string? enteredKey = string.IsNullOrWhiteSpace(ApiKeyBox.Password) ? null : ApiKeyBox.Password;
-            ConnectionCheckResult result = await _orchestrator.VerifyConnectionAsync(enteredKey);
+            ConnectionCheckResult result = await _orchestrator.VerifyConnectionAsync(
+                enteredKey,
+                overrideBaseUrl: string.IsNullOrWhiteSpace(testBaseUrl) ? null : testBaseUrl,
+                overrideModel: string.IsNullOrWhiteSpace(testModel) ? null : testModel);
             ConnectionTestResultText.Text = result.Summary;
             ConnectionTestResultText.Foreground = new SolidColorBrush(result.Ok
                 ? Color.FromRgb(52, 211, 153)
@@ -1243,8 +1284,12 @@ public partial class CommandBarWindow : Window
     private async void OnSaveSettingsClick(object sender, RoutedEventArgs e)
     {
         RasenganSettings updated = _orchestrator.CurrentSettings;
+        if (ProviderPresetCombo.SelectedItem is string prov) updated.ProviderPreset = prov;
+        string enteredBaseUrl = ApiBaseUrlBox.Text.Trim();
+        updated.ApiBaseUrl = string.IsNullOrWhiteSpace(enteredBaseUrl) ? "https://api.mistral.ai" : enteredBaseUrl;
         if (ModeCombo.SelectedItem is AgentMode m) updated.Mode = m;
-        if (VisionModelCombo.SelectedItem is string vm) updated.VisionModel = vm;
+        string enteredModel = VisionModelCombo.Text.Trim();
+        if (!string.IsNullOrWhiteSpace(enteredModel)) updated.VisionModel = enteredModel;
         if (ReasoningEffortCombo.SelectedItem is string re) updated.ReasoningEffort = re;
         if (VoiceCombo.SelectedItem is string v) updated.VoiceId = v;
         if (OrbThemeCombo.SelectedItem is string th) updated.OrbTheme = th;
@@ -1257,6 +1302,8 @@ public partial class CommandBarWindow : Window
 
         updated.SubscriptionOnlyMode = SubOnlyCheck.IsChecked == true;
         updated.LocalMonthlyTokenCap = long.TryParse(MonthlyTokenCapBox.Text.Trim(), out long cap) && cap > 0 ? cap : 0;
+        updated.SmartTextFirstVision = SmartTextFirstCheck.IsChecked == true;
+        updated.VerifyActionsBeforeDone = VerifyBeforeDoneCheck.IsChecked == true;
         updated.ShowShortChat = ShowShortChatCheck.IsChecked == true;
         updated.VoiceOutputEnabled = VoiceOutputCheck.IsChecked == true;
         updated.VisibleInObs = VisibleInObsCheck.IsChecked == true;

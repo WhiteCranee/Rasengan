@@ -4,17 +4,21 @@ using System.Windows;
 using System.Windows.Automation;
 using Rasengan.Core.Abstractions;
 using Rasengan.Core.Models;
+using Rasengan.Core.Safety;
 using Rasengan.Windows.Native;
 
 namespace Rasengan.Windows.Accessibility;
 
 /// <summary>
 /// Deep cached Windows UI Automation scanner using native COM FindAll + CacheRequest
-/// with multi-monitor fallback, Firefox ghost-menu filtering, 4-tier button-first priority,
-/// full-tree target_text resolution, and tight magnetic snapping for tiny icons.
+/// with anti-freeze timeout isolation (never hangs on frozen Electron/VS Code/Chrome trees),
+/// live control Value/State/Focus extraction, duplicate-button sibling disambiguation,
+/// visible alert extraction, elevated-window (UIPI) detection, Firefox ghost-menu filtering,
+/// 4-tier button-first priority, full-tree target_text resolution, and tight magnetic snapping.
 /// </summary>
 public sealed class UiAutomationScanner : IUiAutomationScanner
 {
+    private const int DefaultScanTimeoutMs = 550;
     private static readonly uint CurrentPid = (uint)Environment.ProcessId;
 
     private static readonly System.Windows.Automation.Condition InteractiveCondition = new OrCondition(
@@ -28,7 +32,12 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.CheckBox),
         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
-        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.SplitButton));
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.SplitButton),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Slider),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Spinner),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TreeItem),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Header));
 
     private static readonly CacheRequest ElementCacheRequest = CreateCacheRequest();
 
@@ -39,6 +48,7 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
     private UiSnapshot? _cachedSnapshot;
     private List<RawUiCandidate> _cachedAllCandidates = [];
     private DateTimeOffset _cachedAtUtc = DateTimeOffset.MinValue;
+    private int _activeTimedOutScans;
 
     public UiSnapshot ScanForegroundWindow(MonitorBounds monitor, int maxElements = 80, bool bypassCache = false)
     {
@@ -67,7 +77,7 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
             }
         }
 
-        (UiSnapshot snapshot, List<RawUiCandidate> allCandidates) = PerformFullScan(hwnd, title, monitor, maxElements);
+        (UiSnapshot snapshot, List<RawUiCandidate> allCandidates) = PerformFullScanWithTimeout(hwnd, title, monitor, maxElements, DefaultScanTimeoutMs);
 
         lock (_cacheLock)
         {
@@ -270,7 +280,7 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
             }
         }
 
-        (UiSnapshot snapshot, List<RawUiCandidate> allCandidates) = PerformFullScan(hwnd, title, monitor, maxElements: 80);
+        (UiSnapshot snapshot, List<RawUiCandidate> allCandidates) = PerformFullScanWithTimeout(hwnd, title, monitor, maxElements: 80, DefaultScanTimeoutMs);
 
         lock (_cacheLock)
         {
@@ -285,36 +295,154 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
         return allCandidates;
     }
 
-    private static (UiSnapshot Snapshot, List<RawUiCandidate> AllCandidates) PerformFullScan(
+    private (UiSnapshot Snapshot, List<RawUiCandidate> AllCandidates) PerformFullScanWithTimeout(
         nint hwnd,
         string title,
         MonitorBounds monitor,
-        int maxElements)
+        int maxElements,
+        int timeoutMs)
     {
         string processName = ReadProcessName(hwnd);
+        bool elevated = Win32Interop.IsWindowHigherElevation(hwnd);
+
+        // Protect against piling up stuck COM threads if an app is completely frozen
+        if (Volatile.Read(ref _activeTimedOutScans) >= 3)
+        {
+            var fallback = new UiSnapshot(
+                title,
+                processName,
+                Array.Empty<UiElementNode>(),
+                StateFingerprint: 0,
+                WindowHandle: hwnd,
+                IsForegroundElevated: elevated,
+                IsReadable: false);
+            return (fallback with { StateFingerprint = fallback.ComputeFingerprint() }, []);
+        }
+
+        (UiSnapshot Snapshot, List<RawUiCandidate> AllCandidates)? result = null;
+        using var done = new ManualResetEventSlim(false);
+        int timedOutFlag = 0;
+
+        var worker = new Thread(() =>
+        {
+            try
+            {
+                result = PerformFullScan(hwnd, title, processName, elevated, monitor, maxElements);
+            }
+            catch
+            {
+            }
+            finally
+            {
+                if (Volatile.Read(ref timedOutFlag) == 1)
+                {
+                    Interlocked.Decrement(ref _activeTimedOutScans);
+                }
+
+                try
+                {
+                    done.Set();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Rasengan-UIA-Scan"
+        };
+        worker.SetApartmentState(ApartmentState.MTA);
+        worker.Start();
+
+        if (done.Wait(timeoutMs) && result.HasValue)
+        {
+            return result.Value;
+        }
+
+        Volatile.Write(ref timedOutFlag, 1);
+        Interlocked.Increment(ref _activeTimedOutScans);
+
+        var unreadable = new UiSnapshot(
+            title,
+            processName,
+            Array.Empty<UiElementNode>(),
+            StateFingerprint: 0,
+            WindowHandle: hwnd,
+            IsForegroundElevated: elevated,
+            IsReadable: false);
+        return (unreadable with { StateFingerprint = unreadable.ComputeFingerprint() }, []);
+    }
+
+    private static (UiSnapshot Snapshot, List<RawUiCandidate> AllCandidates) PerformFullScan(
+        nint hwnd,
+        string title,
+        string processName,
+        bool isElevated,
+        MonitorBounds monitor,
+        int maxElements)
+    {
         var elements = new List<UiElementNode>(Math.Min(maxElements, 96));
         var allCandidates = new List<RawUiCandidate>(256);
+        var contextAnchors = new List<UiTextAnchor>(128);
+        var visibleAlerts = new List<string>(6);
+        bool readable = false;
 
         try
         {
             AutomationElement? root = AutomationElement.FromHandle(hwnd);
             if (root is null)
             {
-                return (new UiSnapshot(title, processName, elements), allCandidates);
+                return (
+                    new UiSnapshot(title, processName, elements, 0, hwnd, isElevated, IsReadable: false),
+                    allCandidates);
             }
 
+            var seenCenters = new HashSet<(int, int)>();
             using (ElementCacheRequest.Activate())
             {
+                // Scan same-process open popup/dropdown HWNDs first (context menus, ComboBox popups, Chromium dropdowns)
+                List<nint> popupHwnds = FindSameProcessPopupWindows(hwnd, monitor);
+                foreach (nint popupHwnd in popupHwnds)
+                {
+                    try
+                    {
+                        AutomationElement? popupRoot = AutomationElement.FromHandle(popupHwnd);
+                        if (popupRoot is not null)
+                        {
+                            AutomationElementCollection popupFound = popupRoot.FindAll(TreeScope.Descendants, InteractiveCondition);
+                            CollectPrioritizedElements(popupFound, monitor, maxElements, elements, allCandidates, contextAnchors, visibleAlerts, seenCenters);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
                 AutomationElementCollection found = root.FindAll(TreeScope.Descendants, InteractiveCondition);
-                CollectPrioritizedElements(found, monitor, maxElements, elements, allCandidates);
+                CollectPrioritizedElements(found, monitor, maxElements, elements, allCandidates, contextAnchors, visibleAlerts, seenCenters);
+                readable = true;
             }
         }
         catch
         {
             // Foreground window may close or be elevated; fall back gracefully to coordinate grid vision.
+            readable = false;
         }
 
-        var snapshot = new UiSnapshot(title, processName, elements);
+        List<UiElementNode> disambiguated = elements.Count >= 2
+            ? UiDisambiguator.AttachDuplicateContextLabels(elements, contextAnchors)
+            : elements;
+
+        var snapshot = new UiSnapshot(
+            title,
+            processName,
+            disambiguated,
+            StateFingerprint: 0,
+            WindowHandle: hwnd,
+            IsForegroundElevated: isElevated,
+            IsReadable: readable,
+            VisibleAlerts: visibleAlerts.Count > 0 ? visibleAlerts : null);
         ulong fp = snapshot.ComputeFingerprint();
         return (snapshot with { StateFingerprint = fp }, allCandidates);
     }
@@ -324,7 +452,10 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
         MonitorBounds monitor,
         int maxElements,
         List<UiElementNode> results,
-        List<RawUiCandidate> allLiveCandidates)
+        List<RawUiCandidate> allLiveCandidates,
+        List<UiTextAnchor> contextAnchors,
+        List<string> visibleAlerts,
+        HashSet<(int, int)> seenCenters)
     {
         int monRight = monitor.Left + monitor.Width;
         int monBottom = monitor.Top + monitor.Height;
@@ -332,8 +463,8 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
 
         // 4-tier priority so top browser toolbars AND spammy timeline links NEVER starve action buttons or open menus:
         // Tier 0: visible open popup MenuItems + text inputs/combos (Delete, Pin, search/composer boxes)
-        // Tier 1: page/app action controls below top browser chrome (Button, SplitButton, CheckBox, RadioButton, TabItem)
-        // Tier 2: page/app links & list items below top browser chrome (Hyperlink, ListItem)
+        // Tier 1: page/app action controls below top browser chrome (Button, SplitButton, CheckBox, RadioButton, TabItem, Slider, Spinner)
+        // Tier 2: page/app links & list/tree items below top browser chrome (Hyperlink, ListItem, TreeItem)
         // Tier 3: top browser toolbar/tab chrome (Y <= monitor.Top + 115)
         var tier0MenuItems = new List<RawUiCandidate>();
         var tier0Inputs = new List<RawUiCandidate>();
@@ -342,14 +473,15 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
         var tier3ChromeControls = new List<RawUiCandidate>();
         var offscreenMenuRects = new List<Rect>();
         var visibleMenuRects = new List<Rect>();
-        var seenCenters = new HashSet<(int, int)>();
+        var seenAlerts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        int limit = Math.Min(found.Count, 2200);
+        int limit = Math.Min(found.Count, 2400);
         for (int i = 0; i < limit; i++)
         {
             try
             {
-                AutomationElement.AutomationElementInformation info = found[i].Cached;
+                AutomationElement el = found[i];
+                AutomationElement.AutomationElementInformation info = el.Cached;
                 ControlType? ct = info.ControlType;
 
                 // Track closed/offscreen vs visible Menu containers to strip Firefox/Gecko ghost context-menu items
@@ -371,13 +503,13 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
                     continue;
                 }
 
-                if (info.IsOffscreen || !info.IsEnabled)
+                if (info.IsOffscreen)
                 {
                     continue;
                 }
 
                 Rect rect = info.BoundingRectangle;
-                if (rect.IsEmpty || double.IsNaN(rect.Width) || double.IsNaN(rect.Height) || rect.Width < 8 || rect.Height < 8)
+                if (rect.IsEmpty || double.IsNaN(rect.Width) || double.IsNaN(rect.Height) || rect.Width < 4 || rect.Height < 4)
                 {
                     continue;
                 }
@@ -395,6 +527,35 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
                 }
 
                 string fullName = (info.Name ?? string.Empty).Trim();
+
+                // Passive Text & Header nodes feed duplicate-button disambiguation AND visible alert detection without cluttering #marks!
+                if (ct == ControlType.Text || ct == ControlType.Header)
+                {
+                    if (fullName.Length > 0)
+                    {
+                        if (contextAnchors.Count < 400 && fullName.Length < 180)
+                        {
+                            contextAnchors.Add(new UiTextAnchor(fullName, left, top, left + width, top + height));
+                        }
+
+                        if (visibleAlerts.Count < 6 &&
+                            fullName.Length >= 4 &&
+                            fullName.Length <= 240 &&
+                            PopupAndAlertWatcher.IsAlarmingText(fullName) &&
+                            seenAlerts.Add(fullName))
+                        {
+                            visibleAlerts.Add(fullName);
+                        }
+                    }
+
+                    continue;
+                }
+
+                if (!info.IsEnabled || width < 8 || height < 8)
+                {
+                    continue;
+                }
+
                 string autoId = (info.AutomationId ?? string.Empty).Trim();
 
                 // Skip hidden Win32 top-left window "System" menu icon (22x22 at corner) so it doesn't waste #1
@@ -426,6 +587,10 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
                     ? string.Concat(rawDisplay.AsSpan(0, 35), "…")
                     : rawDisplay;
 
+                string? valuePreview = ExtractCachedValuePreview(el, info.IsPassword);
+                string? stateLabel = ExtractCachedState(el, ct);
+                bool isFocused = info.HasKeyboardFocus;
+
                 var candidate = new RawUiCandidate(
                     FullName: rawDisplay,
                     DisplayName: displayName,
@@ -437,7 +602,10 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
                     Width: width,
                     Height: height,
                     CenterX: cx,
-                    CenterY: cy);
+                    CenterY: cy,
+                    ValuePreview: valuePreview,
+                    State: stateLabel,
+                    IsFocused: isFocused);
 
                 if (isMenu)
                 {
@@ -453,7 +621,9 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
                                            ct == ControlType.SplitButton ||
                                            ct == ControlType.CheckBox ||
                                            ct == ControlType.RadioButton ||
-                                           ct == ControlType.TabItem;
+                                           ct == ControlType.TabItem ||
+                                           ct == ControlType.Slider ||
+                                           ct == ControlType.Spinner;
                     if (isActionControl)
                     {
                         tier1ActionControls.Add(candidate);
@@ -493,7 +663,7 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
             .Concat(tier2ContentLinks)
             .Concat(tier3ChromeControls);
 
-        int nextMarkId = 1;
+        int nextMarkId = results.Count + 1;
         foreach (RawUiCandidate c in ordered)
         {
             allLiveCandidates.Add(c);
@@ -513,9 +683,170 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
                     Width: c.Width,
                     Height: c.Height,
                     NormalizedX: nx,
-                    NormalizedY: ny));
+                    NormalizedY: ny,
+                    ValuePreview: c.ValuePreview,
+                    State: c.State,
+                    IsFocused: c.IsFocused));
             }
         }
+    }
+
+    private static string? ExtractCachedValuePreview(AutomationElement el, bool isPassword)
+    {
+        if (isPassword)
+        {
+            return "(password)";
+        }
+
+        try
+        {
+            object? raw = el.GetCachedPropertyValue(ValuePattern.ValueProperty, ignoreDefaultValue: true);
+            if (raw is string val && !string.IsNullOrWhiteSpace(val))
+            {
+                string singleLine = val.Replace('\r', ' ').Replace('\n', ' ').Trim();
+                if (singleLine.Length == 0)
+                {
+                    return null;
+                }
+
+                return singleLine.Length > 48
+                    ? string.Concat(singleLine.AsSpan(0, 47), "…")
+                    : singleLine;
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    private static string? ExtractCachedState(AutomationElement el, ControlType? ct)
+    {
+        string? toggleStr = null;
+        bool isSelected = false;
+        string? expandStr = null;
+
+        try
+        {
+            object? rawToggle = el.GetCachedPropertyValue(TogglePattern.ToggleStateProperty, ignoreDefaultValue: true);
+            if (rawToggle is ToggleState ts)
+            {
+                toggleStr = ts switch
+                {
+                    ToggleState.On => "on",
+                    ToggleState.Off => "off",
+                    ToggleState.Indeterminate => "mixed",
+                    _ => null
+                };
+            }
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            object? rawSel = el.GetCachedPropertyValue(SelectionItemPattern.IsSelectedProperty, ignoreDefaultValue: true);
+            if (rawSel is bool sel && sel)
+            {
+                isSelected = true;
+            }
+        }
+        catch
+        {
+        }
+
+        if (ct == ControlType.ComboBox || ct == ControlType.MenuItem || ct == ControlType.TreeItem || ct == ControlType.Button)
+        {
+            try
+            {
+                object? rawExp = el.GetCachedPropertyValue(ExpandCollapsePattern.ExpandCollapseStateProperty, ignoreDefaultValue: true);
+                if (rawExp is ExpandCollapseState ecs)
+                {
+                    expandStr = ecs switch
+                    {
+                        ExpandCollapseState.Expanded or ExpandCollapseState.PartiallyExpanded => "expanded",
+                        ExpandCollapseState.Collapsed => "collapsed",
+                        _ => null
+                    };
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        var parts = new List<string>(3);
+        if (toggleStr is not null) parts.Add(toggleStr);
+        if (isSelected) parts.Add("selected");
+        if (expandStr is not null) parts.Add(expandStr);
+        return parts.Count > 0 ? string.Join(' ', parts) : null;
+    }
+
+    private static List<nint> FindSameProcessPopupWindows(nint mainHwnd, MonitorBounds monitor)
+    {
+        var popups = new List<nint>(4);
+        _ = Win32Interop.GetWindowThreadProcessId(mainHwnd, out uint mainPid);
+        if (mainPid == 0 || mainPid == CurrentPid)
+        {
+            return popups;
+        }
+
+        Win32Interop.EnumWindows((hWnd, lParam) =>
+        {
+            if (popups.Count >= 4)
+            {
+                return false;
+            }
+
+            if (hWnd == mainHwnd || !Win32Interop.IsWindowVisible(hWnd) || Win32Interop.IsIconic(hWnd))
+            {
+                return true;
+            }
+
+            _ = Win32Interop.GetWindowThreadProcessId(hWnd, out uint pid);
+            if (pid != mainPid)
+            {
+                return true;
+            }
+
+            var cls = new StringBuilder(64);
+            if (Win32Interop.GetClassName(hWnd, cls, cls.Capacity) > 0)
+            {
+                string className = cls.ToString();
+                if (className is "tooltips_class32" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "Progman" or "WorkerW")
+                {
+                    return true;
+                }
+            }
+
+            if (!Win32Interop.GetWindowRect(hWnd, out Win32Interop.RECT rc))
+            {
+                return true;
+            }
+
+            int w = rc.Right - rc.Left;
+            int h = rc.Bottom - rc.Top;
+            if (w < 30 || h < 20)
+            {
+                return true;
+            }
+
+            // Must intersect the active monitor and look like a popup/menu/dropdown (smaller than or distinct from main window)
+            int overlapLeft = Math.Max(rc.Left, monitor.Left);
+            int overlapTop = Math.Max(rc.Top, monitor.Top);
+            int overlapRight = Math.Min(rc.Right, monitor.Left + monitor.Width);
+            int overlapBottom = Math.Min(rc.Bottom, monitor.Top + monitor.Height);
+            if (overlapRight - overlapLeft >= 24 && overlapBottom - overlapTop >= 18)
+            {
+                popups.Add(hWnd);
+            }
+
+            return true;
+        }, nint.Zero);
+
+        return popups;
     }
 
     private static nint ResolveTargetWindowOnMonitor(MonitorBounds monitor)
@@ -686,6 +1017,11 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
         cr.Add(AutomationElement.IsEnabledProperty);
         cr.Add(AutomationElement.IsPasswordProperty);
         cr.Add(AutomationElement.AutomationIdProperty);
+        cr.Add(AutomationElement.HasKeyboardFocusProperty);
+        cr.Add(ValuePattern.ValueProperty);
+        cr.Add(TogglePattern.ToggleStateProperty);
+        cr.Add(SelectionItemPattern.IsSelectedProperty);
+        cr.Add(ExpandCollapsePattern.ExpandCollapseStateProperty);
         return cr;
     }
 
@@ -732,5 +1068,8 @@ public sealed class UiAutomationScanner : IUiAutomationScanner
         int Width,
         int Height,
         int CenterX,
-        int CenterY);
+        int CenterY,
+        string? ValuePreview = null,
+        string? State = null,
+        bool IsFocused = false);
 }

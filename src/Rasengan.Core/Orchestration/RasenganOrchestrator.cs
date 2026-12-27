@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using Rasengan.Core.Abstractions;
 using Rasengan.Core.Mistral;
@@ -9,8 +10,28 @@ using Rasengan.Core.Safety;
 
 namespace Rasengan.Core.Orchestration;
 
-public sealed class RasenganOrchestrator : IAsyncDisposable
+public sealed partial class RasenganOrchestrator : IAsyncDisposable
 {
+    [GeneratedRegex(
+        @"(?i)\b(?:look|see|show|draw|paint|sketch|color|colour|red|blue|green|yellow|purple|orange|pink|icon|picture|image|photo|chart|graph|map|circle|square|line|arrow|here|pointing|cursor|mouse|screen|screenshot|what'?s on|what am i|canvas|pixel|tiny|zoom|layout|design|highlight|annotate)\b",
+        RegexOptions.Compiled)]
+    private static partial Regex VisualPromptRegex();
+
+    private static readonly HashSet<string> VisualCanvasProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "mspaint", "photoshop", "gimp", "gimp-2.10", "blender", "figma", "robloxplayerbeta",
+        "obs64", "vlc", "photos", "microsoft.photos", "krita", "clipstudiopaint", "aseprite"
+    };
+
+    private static readonly HashSet<string> FastLaunchApps = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "calculator", "calc", "notepad", "paint", "ms paint", "mspaint",
+        "chrome", "google chrome", "firefox", "edge", "microsoft edge",
+        "explorer", "file explorer", "files", "settings", "windows settings",
+        "terminal", "windows terminal", "powershell", "cmd", "command prompt",
+        "task manager", "taskmgr", "spotify", "discord",
+        "vs code", "vscode", "visual studio code", "code", "snipping tool"
+    };
     private readonly IScreenCapturer _screen;
     private readonly IUiAutomationScanner _uia;
     private readonly IInputController _input;
@@ -438,13 +459,25 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
 
     public IReadOnlyList<MonitorBounds> GetAvailableMonitors() => _screen.GetMonitors();
 
-    public Task<ConnectionCheckResult> VerifyConnectionAsync(string? overrideApiKey = null, CancellationToken ct = default)
+    public Task<ConnectionCheckResult> VerifyConnectionAsync(
+        string? overrideApiKey = null,
+        CancellationToken ct = default,
+        string? overrideBaseUrl = null,
+        string? overrideModel = null)
     {
         string? key = !string.IsNullOrWhiteSpace(overrideApiKey)
             ? overrideApiKey.Trim()
             : _secretStore.LoadApiKey();
 
-        return _visionClient.VerifyConnectionAsync(key ?? string.Empty, _settings.VisionModel, ct);
+        string baseUrl = !string.IsNullOrWhiteSpace(overrideBaseUrl)
+            ? overrideBaseUrl.Trim()
+            : _settings.ApiBaseUrl;
+
+        string model = !string.IsNullOrWhiteSpace(overrideModel)
+            ? overrideModel.Trim()
+            : _settings.VisionModel;
+
+        return _visionClient.VerifyConnectionAsync(key ?? string.Empty, model, ct, baseUrl);
     }
 
     public void UpdateSettings(RasenganSettings updated, string? newApiKey = null)
@@ -1332,13 +1365,36 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         return true;
     }
 
-    private static bool IsInstantLocalReflexCommand(string lowerClean) =>
-        lowerClean is "scroll down" or "scroll down please" or "scroll up" or "scroll up please"
+    private static bool IsInstantLocalReflexCommand(string lowerClean)
+    {
+        if (lowerClean is "scroll down" or "scroll down please" or "scroll up" or "scroll up please"
             or "go back" or "navigate back" or "go forward"
             or "new tab" or "open new tab" or "close tab" or "close this tab" or "reopen tab"
             or "refresh" or "reload" or "reload page"
             or "copy" or "copy that" or "paste" or "paste it"
-            or "undo" or "undo that" or "select all" or "press enter" or "switch window" or "alt tab";
+            or "undo" or "undo that" or "redo" or "redo that"
+            or "select all" or "press enter" or "switch window" or "alt tab"
+            or "minimize" or "minimize window" or "maximize" or "maximize window" or "restore window"
+            or "close window" or "close this window" or "close app"
+            or "snap left" or "window left" or "snap right" or "window right"
+            or "volume up" or "turn up volume" or "louder"
+            or "volume down" or "turn down volume" or "quieter"
+            or "mute" or "mute volume" or "unmute"
+            or "play" or "pause music" or "play pause" or "resume music"
+            or "next track" or "next song" or "skip song"
+            or "previous track" or "previous song")
+        {
+            return true;
+        }
+
+        if (lowerClean.StartsWith("open ", StringComparison.Ordinal))
+        {
+            string app = lowerClean[5..].Trim();
+            return FastLaunchApps.Contains(app);
+        }
+
+        return false;
+    }
 
     private static bool IsDanglingTrailingWord(string word) =>
         word is "the" or "a" or "an" or "to" or "on" or "in" or "at" or "and" or "or" or "but"
@@ -1484,6 +1540,11 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 _ = ExecuteReflexAsync("Undone", () => _input.PressHotkeyAsync(["Ctrl", "Z"], CancellationToken.None));
                 return true;
 
+            case "redo":
+            case "redo that":
+                _ = ExecuteReflexAsync("Redone", () => _input.PressHotkeyAsync(["Ctrl", "Y"], CancellationToken.None));
+                return true;
+
             case "select all":
                 _ = ExecuteReflexAsync("Selected all", () => _input.PressHotkeyAsync(["Ctrl", "A"], CancellationToken.None));
                 return true;
@@ -1497,7 +1558,83 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 _ = ExecuteReflexAsync("Switching window", () => _input.PressHotkeyAsync(["Alt", "Tab"], CancellationToken.None));
                 return true;
 
+            case "minimize":
+            case "minimize window":
+                _ = ExecuteReflexAsync("Minimized", () => { _input.ControlForegroundWindow("minimize"); return Task.CompletedTask; });
+                return true;
+
+            case "maximize":
+            case "maximize window":
+                _ = ExecuteReflexAsync("Maximized", () => { _input.ControlForegroundWindow("maximize"); return Task.CompletedTask; });
+                return true;
+
+            case "restore window":
+                _ = ExecuteReflexAsync("Restored", () => { _input.ControlForegroundWindow("restore"); return Task.CompletedTask; });
+                return true;
+
+            case "close window":
+            case "close this window":
+            case "close app":
+                _ = ExecuteReflexAsync("Closed window", () => { _input.ControlForegroundWindow("close"); return Task.CompletedTask; });
+                return true;
+
+            case "snap left":
+            case "window left":
+                _ = ExecuteReflexAsync("Snapped left", () => _input.PressHotkeyAsync(["Win", "Left"], CancellationToken.None));
+                return true;
+
+            case "snap right":
+            case "window right":
+                _ = ExecuteReflexAsync("Snapped right", () => _input.PressHotkeyAsync(["Win", "Right"], CancellationToken.None));
+                return true;
+
+            case "volume up":
+            case "turn up volume":
+            case "louder":
+                _ = ExecuteReflexAsync("Volume up", () => { _input.SendMediaKey("volume_up"); return Task.CompletedTask; });
+                return true;
+
+            case "volume down":
+            case "turn down volume":
+            case "quieter":
+                _ = ExecuteReflexAsync("Volume down", () => { _input.SendMediaKey("volume_down"); return Task.CompletedTask; });
+                return true;
+
+            case "mute":
+            case "mute volume":
+            case "unmute":
+                _ = ExecuteReflexAsync("Toggled mute", () => { _input.SendMediaKey("mute"); return Task.CompletedTask; });
+                return true;
+
+            case "play":
+            case "pause music":
+            case "play pause":
+            case "resume music":
+                _ = ExecuteReflexAsync("Play/Pause", () => { _input.SendMediaKey("play_pause"); return Task.CompletedTask; });
+                return true;
+
+            case "next track":
+            case "next song":
+            case "skip song":
+                _ = ExecuteReflexAsync("Next track", () => { _input.SendMediaKey("next"); return Task.CompletedTask; });
+                return true;
+
+            case "previous track":
+            case "previous song":
+                _ = ExecuteReflexAsync("Previous track", () => { _input.SendMediaKey("prev"); return Task.CompletedTask; });
+                return true;
+
             default:
+                if (normalizedCommand.StartsWith("open ", StringComparison.Ordinal))
+                {
+                    string app = normalizedCommand[5..].Trim();
+                    if (FastLaunchApps.Contains(app) && _input.TryLaunchAppOrUrl(app))
+                    {
+                        _ = ExecuteReflexAsync($"Opening {app}", () => Task.CompletedTask);
+                        return true;
+                    }
+                }
+
                 return false;
         }
     }
@@ -1564,12 +1701,45 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         });
     }
 
+    public static bool ShouldAttachScreenshot(
+        bool smartTextFirstEnabled,
+        UiSnapshot snapshot,
+        string? userPrompt,
+        bool forceScreenshot)
+    {
+        if (!smartTextFirstEnabled || forceScreenshot)
+        {
+            return true;
+        }
+
+        if (!snapshot.IsReadable || snapshot.IsForegroundElevated || !snapshot.HasRichActionableTree())
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(snapshot.ActiveProcessName) &&
+            VisualCanvasProcesses.Contains(snapshot.ActiveProcessName.Trim()))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(userPrompt) && VisualPromptRegex().IsMatch(userPrompt))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
     private async Task RunAgentLoopAsync(string userPrompt, int generation, CancellationToken ct)
     {
-        string? apiKey = _secretStore.LoadApiKey();
-        if (string.IsNullOrWhiteSpace(apiKey))
+        string apiKey = _secretStore.LoadApiKey() ?? string.Empty;
+        string apiBaseUrl = _settings.ApiBaseUrl;
+        bool isLocalProvider = MistralVisionAgentClient.IsLocalEndpoint(apiBaseUrl);
+
+        if (string.IsNullOrWhiteSpace(apiKey) && !isLocalProvider)
         {
-            PublishError("Missing Mistral API key — open Settings to add it.", isQuota: false);
+            PublishError("Missing API key — open Settings to add it.", isQuota: false);
             return;
         }
 
@@ -1583,13 +1753,27 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
 
             EnsureSystemMessage(_settings.Mode, _activeMonitor);
 
-            // Reuse <0ms hot-cached frame/UI if fresh (<350ms); skip resending identical image/UI bytes!
+            // Reuse <0ms hot-cached frame/UI if fresh (<350ms); skip resending identical image/UI bytes,
+            // AND omit full screenshot on rich UIA apps when Smart Text-First Vision is enabled!
             (ScreenFrame? frame, UiSnapshot snapshot, long uiMs, long capMs, bool uiReused) = GetHotOrFreshContext();
 
-            byte[]? initialImage = SelectImageToSend(frame, zoomedCropJpeg: null, out bool initialImgSent);
+            bool attachInitialScreenshot = ShouldAttachScreenshot(_settings.SmartTextFirstVision, snapshot, userPrompt, forceScreenshot: false);
+            bool initialImgSent = false;
+            byte[]? initialImage = attachInitialScreenshot
+                ? SelectImageToSend(frame, zoomedCropJpeg: null, out initialImgSent)
+                : null;
+            bool initialTextFirstOmitted = !attachInitialScreenshot && frame is not null;
             bool initialUiUnchanged = IsUiUnchanged(snapshot, out ulong initialUiFp);
             CursorOverlayInfo initialCursors = ReadNormalizedCursorInfo(_activeMonitor);
-            string observationPrompt = BuildObservationText(userPrompt, snapshot, isInitialUserMessage: true, uiUnchanged: initialUiUnchanged, screenUnchanged: !initialImgSent && frame is not null, screenUnavailable: frame is null, cursorInfo: initialCursors);
+            string observationPrompt = BuildObservationText(
+                userPrompt,
+                snapshot,
+                isInitialUserMessage: true,
+                uiUnchanged: initialUiUnchanged,
+                screenUnchanged: attachInitialScreenshot && !initialImgSent && frame is not null,
+                screenUnavailable: attachInitialScreenshot && frame is null,
+                cursorInfo: initialCursors,
+                textFirstOmitted: initialTextFirstOmitted);
             _lastSentUiFingerprint = initialUiFp;
 
             lock (_stateLock)
@@ -1614,6 +1798,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
             bool stepImgSent = initialImgSent;
             string? lastActionSig = null;
             int repeatedActionCount = 0;
+            int alertInterruptCount = 0;
 
             for (int step = 0; step < maxSteps; step++)
             {
@@ -1637,7 +1822,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 Channel<string>? ttsChannel = null;
                 CancellationTokenSource? stepTtsCts = null;
 
-                if (_settings.VoiceOutputEnabled)
+                if (_settings.VoiceOutputEnabled && !string.IsNullOrWhiteSpace(apiKey))
                 {
                     stepTtsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     lock (_stateLock)
@@ -1669,7 +1854,8 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                             ttsChannel?.Writer.TryWrite(delta);
                         },
                         ct,
-                        reasoningEffort).ConfigureAwait(false);
+                        reasoningEffort,
+                        apiBaseUrl).ConfigureAwait(false);
                 }
                 catch (MistralApiException apiEx) when (apiEx.IsRecoverableHistoryError)
                 {
@@ -1701,7 +1887,8 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                             ttsChannel?.Writer.TryWrite(delta);
                         },
                         ct,
-                        reasoningEffort).ConfigureAwait(false);
+                        reasoningEffort,
+                        apiBaseUrl).ConfigureAwait(false);
                 }
 
                 ttsChannel?.Writer.TryComplete();
@@ -1749,19 +1936,33 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 string? zoomedCaption = null;
                 AgentAction? lastZoomAction = null;
                 bool didMutatingAction = false;
+                bool didVerifiableMutatingAction = false;
+                bool anyVerifiedChange = false;
                 bool didNavigationOrEnter = false;
                 bool anyActionFailed = false;
+                bool forceNextScreenshot = false;
+                string? watcherSurpriseMessage = null;
 
-                foreach (AgentAction action in turn.ToolCalls)
+                UiSnapshot batchBaselineSnap = snapshot;
+                UiSnapshot liveActionSnap = snapshot;
+                ScreenFrame? liveActionFrame = frame;
+
+                for (int actionIdx = 0; actionIdx < turn.ToolCalls.Count; actionIdx++)
                 {
                     ct.ThrowIfCancellationRequested();
+                    AgentAction action = turn.ToolCalls[actionIdx];
+                    AgentAction? nextAction = actionIdx + 1 < turn.ToolCalls.Count ? turn.ToolCalls[actionIdx + 1] : null;
 
                     if (action.Kind == ActionKind.Done)
                     {
-                        // Honor batched `done` immediately when all actions succeeded (saves a full extra LLM round trip!).
-                        // Defer `done` ONLY if an action in this batch failed/was blocked/denied so Rasengan can recover cleanly.
+                        // Hard Anti-False-Done Gate:
+                        // 1. Defer if an earlier action in this batch failed/was blocked/denied.
+                        // 2. Defer if the zero-model post-action verifier confirmed ZERO observable screen/UI effect
+                        //    after a verifiable mutating action (catches dead clicks, wrong coords, UIPI silent drops!).
+                        // 3. Honor batched `done` immediately when all actions succeeded AND verified change (1-turn speed!).
                         if (anyActionFailed)
                         {
+                            forceNextScreenshot = true;
                             AppendToolResult(action, new JsonObject
                             {
                                 ["ok"] = false,
@@ -1771,12 +1972,26 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                             continue;
                         }
 
+                        if (_settings.VerifyActionsBeforeDone && didVerifiableMutatingAction && !anyVerifiedChange)
+                        {
+                            forceNextScreenshot = true;
+                            ActivityLogged?.Invoke("Anti-false-done gate: deferred premature done (zero observable screen/UI change).");
+                            AppendToolResult(action, new JsonObject
+                            {
+                                ["ok"] = false,
+                                ["deferred"] = true,
+                                ["verified_change"] = false,
+                                ["reason"] = "Your action had no observable effect on the screen or UI controls. Inspect the fresh screenshot and fix before finishing."
+                            });
+                            continue;
+                        }
+
                         string summary = !string.IsNullOrWhiteSpace(action.Summary) ? action.Summary! : turn.AssistantText;
                         if (!string.IsNullOrWhiteSpace(summary))
                         {
                             _assistantSpeech = summary;
                             ChatMessagePosted?.Invoke(new ChatMessageItem("assistant", summary, DateTimeOffset.UtcNow));
-                            if (string.IsNullOrWhiteSpace(turn.AssistantText) && _settings.VoiceOutputEnabled)
+                            if (string.IsNullOrWhiteSpace(turn.AssistantText) && _settings.VoiceOutputEnabled && !string.IsNullOrWhiteSpace(apiKey))
                             {
                                 SpeakStandalone(apiKey, summary, ct);
                             }
@@ -1796,6 +2011,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                         repeatedActionCount++;
                         if (repeatedActionCount >= 2)
                         {
+                            forceNextScreenshot = true;
                             AppendToolResult(action, new JsonObject
                             {
                                 ["ok"] = false,
@@ -1812,13 +2028,17 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                     }
 
                     (JsonObject toolResult, byte[]? cropBytes, string? cropCaption, bool mutated) =
-                        await ExecuteSingleActionAsync(action, snapshot, ct).ConfigureAwait(false);
+                        await ExecuteSingleActionAsync(action, liveActionSnap, userPrompt, ct).ConfigureAwait(false);
 
-                    AppendToolResult(action, toolResult);
+                    if (action.Kind == ActionKind.Look)
+                    {
+                        forceNextScreenshot = true;
+                    }
 
                     if (toolResult["ok"]?.GetValue<bool>() == false)
                     {
                         anyActionFailed = true;
+                        forceNextScreenshot = true;
                     }
 
                     if (cropBytes is not null)
@@ -1831,6 +2051,13 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                     if (mutated)
                     {
                         didMutatingAction = true;
+                        bool isVerifiable = action.Kind is ActionKind.Click or ActionKind.DoubleClick or ActionKind.RightClick
+                            or ActionKind.TypeText or ActionKind.PressHotkey or ActionKind.Drag or ActionKind.DragPath or ActionKind.FocusWindow;
+                        if (isVerifiable)
+                        {
+                            didVerifiableMutatingAction = true;
+                        }
+
                         if (action.Kind is ActionKind.Click or ActionKind.DoubleClick or ActionKind.Drag or ActionKind.DragPath or ActionKind.FocusWindow ||
                             (action.Kind == ActionKind.PressHotkey &&
                              action.Keys is not null &&
@@ -1838,7 +2065,69 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                         {
                             didNavigationOrEnter = true;
                         }
+
+                        // Zero-Model Local Post-Action Verification + Mid-Batch Unexpected Popup/Alert Watcher
+                        if (_settings.VerifyActionsBeforeDone || nextAction is not null)
+                        {
+                            int settleMs = action.Kind is ActionKind.Click or ActionKind.DoubleClick or ActionKind.PressHotkey or ActionKind.FocusWindow ? 65 : 40;
+                            await Task.Delay(settleMs, ct).ConfigureAwait(false);
+
+                            (UiSnapshot postSnap, ScreenFrame? postFrame, bool verifiedChange) =
+                                VerifyPostActionState(liveActionSnap, liveActionFrame, action, toolResult);
+
+                            anyVerifiedChange |= verifiedChange;
+                            if (!verifiedChange && isVerifiable)
+                            {
+                                forceNextScreenshot = true;
+                            }
+
+                            string? surprise = PopupAndAlertWatcher.CheckUnexpectedEvent(
+                                batchBaselineSnap,
+                                postSnap,
+                                nextAction,
+                                action.Kind,
+                                ref alertInterruptCount);
+
+                            liveActionSnap = postSnap;
+                            if (postFrame is not null)
+                            {
+                                liveActionFrame = postFrame;
+                            }
+
+                            AppendToolResult(action, toolResult);
+
+                            if (!string.IsNullOrWhiteSpace(surprise))
+                            {
+                                watcherSurpriseMessage = surprise;
+                                forceNextScreenshot = true;
+                                ActivityLogged?.Invoke($"Watcher held back remaining batch: {surprise}");
+
+                                // Close all remaining tool calls in this batch with clean aborted responses (preserves strict tool_call_id balance!)
+                                for (int j = actionIdx + 1; j < turn.ToolCalls.Count; j++)
+                                {
+                                    AppendToolResult(turn.ToolCalls[j], new JsonObject
+                                    {
+                                        ["ok"] = false,
+                                        ["aborted_by_watcher"] = true,
+                                        ["reason"] = surprise
+                                    });
+                                }
+
+                                break;
+                            }
+
+                            // If window switched legitimately (not a surprise popup), advance baseline for subsequent actions
+                            if ((batchBaselineSnap.WindowHandle != nint.Zero && postSnap.WindowHandle != nint.Zero && batchBaselineSnap.WindowHandle != postSnap.WindowHandle) ||
+                                !string.Equals(batchBaselineSnap.ActiveWindowTitle, postSnap.ActiveWindowTitle, StringComparison.Ordinal))
+                            {
+                                batchBaselineSnap = postSnap;
+                            }
+
+                            continue;
+                        }
                     }
+
+                    AppendToolResult(action, toolResult);
                 }
 
                 execSw.Stop();
@@ -1877,7 +2166,7 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                     continue;
                 }
 
-                if (didMutatingAction)
+                if (didMutatingAction || forceNextScreenshot)
                 {
                     lock (_hotCacheLock)
                     {
@@ -1885,8 +2174,14 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                         _hotSnapshot = null;
                     }
 
-                    await Task.Delay(didNavigationOrEnter ? 240 : 65, ct).ConfigureAwait(false);
-                    (frame, snapshot, stepUiMs, stepCapMs) = CaptureContextWithTiming(forceKeyframe: false, bypassUiCache: true);
+                    if (didNavigationOrEnter && watcherSurpriseMessage is null)
+                    {
+                        await Task.Delay(160, ct).ConfigureAwait(false);
+                    }
+
+                    (frame, snapshot, stepUiMs, stepCapMs) = CaptureContextWithTiming(
+                        forceKeyframe: forceNextScreenshot,
+                        bypassUiCache: true);
                     stepUiReused = false;
 
                     // If the same turn BOTH mutated the screen AND zoomed, recapture the zoom crop AFTER repaint
@@ -1913,11 +2208,42 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                     stepUiReused = true;
                 }
 
-                byte[]? nextImage = SelectImageToSend(frame, zoomedCropJpeg: null, out stepImgSent);
-                bool nextUiUnchanged = IsUiUnchanged(snapshot, out ulong nextUiFp);
-                _lastSentUiFingerprint = nextUiFp;
+                bool attachNextScreenshot = ShouldAttachScreenshot(_settings.SmartTextFirstVision, snapshot, userPrompt, forceNextScreenshot);
+                byte[]? nextImage;
+                if (attachNextScreenshot)
+                {
+                    // If forceNextScreenshot was triggered (e.g. Look, failed/unverified click, surprise alert), always send fresh JPEG even if hash matched!
+                    if (forceNextScreenshot && frame is { JpegBytes.Length: > 0 })
+                    {
+                        _lastSentFrameHash = frame.ContentHash;
+                        stepImgSent = true;
+                        nextImage = frame.JpegBytes;
+                    }
+                    else
+                    {
+                        nextImage = SelectImageToSend(frame, zoomedCropJpeg: null, out stepImgSent);
+                    }
+                }
+                else
+                {
+                    nextImage = null;
+                    stepImgSent = false;
+                }
+
+                bool nextTextFirstOmitted = !attachNextScreenshot && frame is not null;
+                bool nextUiUnchanged = !forceNextScreenshot && IsUiUnchanged(snapshot, out ulong nextUiFp);
+                _lastSentUiFingerprint = snapshot.ComputeFingerprint();
                 CursorOverlayInfo nextCursors = ReadNormalizedCursorInfo(_activeMonitor);
-                string nextCaption = BuildObservationText(null, snapshot, isInitialUserMessage: false, uiUnchanged: nextUiUnchanged, screenUnchanged: !stepImgSent && frame is not null, screenUnavailable: frame is null, cursorInfo: nextCursors);
+                string nextCaption = BuildObservationText(
+                    null,
+                    snapshot,
+                    isInitialUserMessage: false,
+                    uiUnchanged: nextUiUnchanged,
+                    screenUnchanged: attachNextScreenshot && !stepImgSent && frame is not null,
+                    screenUnavailable: attachNextScreenshot && frame is null,
+                    cursorInfo: nextCursors,
+                    textFirstOmitted: nextTextFirstOmitted,
+                    watcherAlert: watcherSurpriseMessage);
 
                 lock (_stateLock)
                 {
@@ -1993,9 +2319,70 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         }
     }
 
+    private (UiSnapshot PostSnap, ScreenFrame? PostFrame, bool VerifiedChange) VerifyPostActionState(
+        UiSnapshot preSnap,
+        ScreenFrame? preFrame,
+        AgentAction action,
+        JsonObject toolResult)
+    {
+        UiSnapshot postSnap = _uia.ScanForegroundWindow(_activeMonitor, maxElements: 80, bypassCache: true);
+
+        bool windowChanged =
+            (preSnap.WindowHandle != nint.Zero && postSnap.WindowHandle != nint.Zero && preSnap.WindowHandle != postSnap.WindowHandle) ||
+            !string.Equals(preSnap.ActiveWindowTitle, postSnap.ActiveWindowTitle, StringComparison.Ordinal);
+
+        bool uiaChanged = postSnap.ComputeSubstantiveFingerprint() != preSnap.ComputeSubstantiveFingerprint();
+
+        ScreenFrame? postFrame = null;
+        bool pixelsChanged = false;
+        if (!windowChanged && !uiaChanged)
+        {
+            int maxDim = _settings.SubscriptionOnlyMode
+                ? Math.Min(_settings.CaptureMaxDimension, 1024)
+                : _settings.CaptureMaxDimension;
+            postFrame = _screen.CaptureFrame(
+                _activeMonitor.Index,
+                maxDim,
+                _settings.JpegQuality,
+                forceKeyframe: false,
+                visualMarks: postSnap,
+                cursorInfo: ReadNormalizedCursorInfo(_activeMonitor));
+            // Compare pure desktop RawPixelHash (unpolluted by [MISTRAL] cursor tag movement!) when available,
+            // falling back to ContentHash for lightweight synthetic frames.
+            ulong prePixelHash = preFrame is not null
+                ? (preFrame.RawPixelHash != 0 ? preFrame.RawPixelHash : preFrame.ContentHash)
+                : 0UL;
+            ulong postPixelHash = postFrame is not null
+                ? (postFrame.RawPixelHash != 0 ? postFrame.RawPixelHash : postFrame.ContentHash)
+                : 0UL;
+
+            pixelsChanged = prePixelHash != 0 &&
+                            postPixelHash != 0 &&
+                            postPixelHash != prePixelHash;
+        }
+
+        bool verified = windowChanged || uiaChanged || pixelsChanged ||
+                        (action.Kind == ActionKind.FocusWindow && toolResult["ok"]?.GetValue<bool>() == true);
+
+        toolResult["verified_change"] = verified;
+        if (windowChanged && !string.IsNullOrWhiteSpace(postSnap.ActiveWindowTitle))
+        {
+            toolResult["active_window"] = postSnap.ActiveWindowTitle;
+        }
+
+        if (action.Kind == ActionKind.TypeText &&
+            postSnap.FocusedElement is { IsPassword: false, ValuePreview: { Length: > 0 } fieldVal })
+        {
+            toolResult["field_value"] = fieldVal;
+        }
+
+        return (postSnap, postFrame, verified);
+    }
+
     private async Task<(JsonObject Result, byte[]? CropJpeg, string? CropCaption, bool Mutated)> ExecuteSingleActionAsync(
         AgentAction action,
         UiSnapshot snapshot,
+        string userPrompt,
         CancellationToken ct)
     {
         (int px, int py, UiElementNode? resolvedElement) = CoordinateMapper.ResolveTarget(
@@ -2044,11 +2431,13 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
             _settings.Mode,
             snapshot,
             resolvedElement,
-            _settings.RequireApprovalForRiskyActions);
+            _settings.RequireApprovalForRiskyActions,
+            userPrompt);
 
         if (risk.Level == RiskLevel.Blocked)
         {
-            if (action.Kind is ActionKind.Click or ActionKind.DoubleClick or ActionKind.RightClick)
+            if (_settings.Mode == AgentMode.Guide &&
+                action.Kind is ActionKind.Click or ActionKind.DoubleClick or ActionKind.RightClick)
             {
                 DrawFallbackHighlight(px, py, resolvedElement, action.Reason ?? "Click here");
             }
@@ -2058,7 +2447,29 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 {
                     ["ok"] = false,
                     ["blocked"] = true,
+                    ["category"] = risk.Category,
                     ["reason"] = risk.Reason
+                },
+                null,
+                null,
+                false);
+        }
+
+        // Admin / Elevated Window (UIPI) Guard: never silently send Win32 input into an elevated Administrator window
+        // that Windows UIPI will silently drop while claiming ok=true!
+        bool requiresWin32Input = action.Kind is ActionKind.Click or ActionKind.DoubleClick or ActionKind.RightClick
+            or ActionKind.Drag or ActionKind.DragPath or ActionKind.TypeText or ActionKind.PressHotkey or ActionKind.Scroll;
+        if (requiresWin32Input &&
+            (snapshot.IsForegroundElevated ||
+             (snapshot.WindowHandle != nint.Zero && _input.IsWindowElevated(snapshot.WindowHandle))))
+        {
+            ActivityLogged?.Invoke($"Blocked input into elevated Admin window '{snapshot.ActiveWindowTitle}' (Windows UIPI).");
+            return (
+                new JsonObject
+                {
+                    ["ok"] = false,
+                    ["elevated_window"] = true,
+                    ["reason"] = $"Foreground window '{snapshot.ActiveWindowTitle}' is running as Administrator (Windows UIPI blocks non-elevated input). Tell the user to click it manually or run Rasengan as Administrator."
                 },
                 null,
                 null,
@@ -2272,6 +2683,16 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                     new JsonObject { ["ok"] = crop is not null, ["region"] = $"{nx},{ny} {nw}x{nh}" },
                     crop,
                     $"High-resolution zoom of global region X={nx}..{Math.Min(1000, nx + nw)}, Y={ny}..{Math.Min(1000, ny + nh)} (0..1000 space). Read exact global (x,y) click coordinates directly from the cyan ruler labels on this crop.",
+                    false);
+            }
+
+            case ActionKind.Look:
+            {
+                ActivityLogged?.Invoke($"Look requested: {action.Reason ?? "visual check"}");
+                return (
+                    new JsonObject { ["ok"] = true, ["screenshot_requested"] = true },
+                    null,
+                    null,
                     false);
             }
 
@@ -2623,9 +3044,11 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         bool uiUnchanged,
         bool screenUnchanged,
         bool screenUnavailable = false,
-        CursorOverlayInfo? cursorInfo = null)
+        CursorOverlayInfo? cursorInfo = null,
+        bool textFirstOmitted = false,
+        string? watcherAlert = null)
     {
-        var sb = new StringBuilder(512);
+        var sb = new StringBuilder(640);
         if (!string.IsNullOrWhiteSpace(userPrompt))
         {
             sb.Append("User: ").AppendLine(userPrompt);
@@ -2633,6 +3056,11 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         else if (!isInitialUserMessage)
         {
             sb.AppendLine(screenUnchanged ? "Post-action (screen unchanged)." : "Post-action frame.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(watcherAlert))
+        {
+            sb.Append("[WATCHER ALERT] ").AppendLine(watcherAlert);
         }
 
         if (cursorInfo is not null &&
@@ -2643,13 +3071,32 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
             sb.Append("Cursors (0..1000): MISTRAL=").Append(mStr).Append(" | USER=").AppendLine(uStr);
         }
 
-        if (screenUnavailable)
+        if (textFirstOmitted)
+        {
+            sb.AppendLine("[Text-first UIA mode — screenshot omitted for speed; call look() if you need visual pixels]");
+        }
+        else if (screenUnavailable)
         {
             sb.AppendLine("[Screen capture temporarily unavailable — do not guess blind coordinates]");
         }
         else if (screenUnchanged && isInitialUserMessage)
         {
             sb.AppendLine("[Screen unchanged since last frame]");
+        }
+
+        if (snapshot.IsForegroundElevated)
+        {
+            sb.AppendLine("[ELEVATED ADMIN WINDOW — standard Win32 input is blocked by Windows UIPI]");
+        }
+
+        if (!snapshot.IsReadable)
+        {
+            sb.AppendLine("[UI tree unavailable or timed out — use screenshot + cyan 0..1000 grid]");
+        }
+
+        if (snapshot.VisibleAlerts is { Count: > 0 })
+        {
+            sb.Append("Visible alerts: ").AppendLine(string.Join(" | ", snapshot.VisibleAlerts.Take(4)));
         }
 
         if (uiUnchanged)
@@ -2670,7 +3117,32 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
                 if (safeName.Length > 36) safeName = string.Concat(safeName.AsSpan(0, 35), "…");
                 sb.Append('#').Append(el.MarkId).Append(' ')
                   .Append(el.ControlType).Append(" \"").Append(safeName).Append('"');
-                if (el.IsPassword) sb.Append(" [PWD]");
+                if (el.IsPassword)
+                {
+                    sb.Append(" [PWD]");
+                }
+                else if (!string.IsNullOrWhiteSpace(el.ValuePreview))
+                {
+                    string val = el.ValuePreview.Replace('\n', ' ').Replace('\r', ' ');
+                    if (val.Length > 40) val = string.Concat(val.AsSpan(0, 39), "…");
+                    sb.Append(" val=\"").Append(val).Append('"');
+                }
+
+                if (!string.IsNullOrWhiteSpace(el.State))
+                {
+                    sb.Append(" [").Append(el.State).Append(']');
+                }
+
+                if (el.IsFocused)
+                {
+                    sb.Append(" [FOCUSED]");
+                }
+
+                if (!string.IsNullOrWhiteSpace(el.ContextLabel))
+                {
+                    sb.Append(" [near: ").Append(el.ContextLabel).Append(']');
+                }
+
                 sb.Append(' ').Append(el.NormalizedX).Append(',').Append(el.NormalizedY).AppendLine();
             }
         }
@@ -2750,8 +3222,8 @@ public sealed class RasenganOrchestrator : IAsyncDisposable
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(6));
-            _ = _visionClient.VerifyConnectionAsync(apiKey, _settings.VisionModel, cts.Token);
-            if (_settings.VoiceOutputEnabled)
+            _ = _visionClient.VerifyConnectionAsync(apiKey, _settings.VisionModel, cts.Token, _settings.ApiBaseUrl);
+            if (_settings.VoiceOutputEnabled && !string.IsNullOrWhiteSpace(apiKey))
             {
                 await PrewarmNextTtsSessionAsync(apiKey).ConfigureAwait(false);
             }

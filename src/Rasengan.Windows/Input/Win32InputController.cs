@@ -289,8 +289,27 @@ public sealed class Win32InputController : IInputController
             return;
         }
 
-        // Batch contiguous Unicode characters into ONE kernel SendInput call (< 1 ms instead of N × 15.6 ms!)
-        var batch = new List<Win32Interop.INPUT>(Math.Min(text.Length * 2, 128));
+        // Batch contiguous Unicode characters in bounded chunks (16 chars / 32 INPUT events) and guard against
+        // unexpected popup/dialog focus steals mid-string so remaining keystrokes never land in the wrong window!
+        nint initialForeground = Win32Interop.GetForegroundWindow();
+        var batch = new List<Win32Interop.INPUT>(48);
+
+        bool HasUnexpectedFocusSteal()
+        {
+            if (initialForeground == nint.Zero)
+            {
+                return false;
+            }
+
+            nint currentFg = Win32Interop.GetForegroundWindow();
+            if (currentFg == nint.Zero || currentFg == initialForeground)
+            {
+                return false;
+            }
+
+            _ = Win32Interop.GetWindowThreadProcessId(currentFg, out uint fgPid);
+            return fgPid != 0 && fgPid != CurrentPid;
+        }
 
         void FlushUnicodeBatch()
         {
@@ -320,6 +339,7 @@ public sealed class Win32InputController : IInputController
                 if (ch == '\n')
                 {
                     FlushUnicodeBatch();
+                    if (HasUnexpectedFocusSteal()) break;
                     await Task.Delay(4, ct).ConfigureAwait(false);
                     SendVirtualKeyTap(0x0D);
                     await Task.Delay(4, ct).ConfigureAwait(false);
@@ -329,6 +349,7 @@ public sealed class Win32InputController : IInputController
                 if (ch == '\t')
                 {
                     FlushUnicodeBatch();
+                    if (HasUnexpectedFocusSteal()) break;
                     await Task.Delay(3, ct).ConfigureAwait(false);
                     SendVirtualKeyTap(0x09);
                     await Task.Delay(3, ct).ConfigureAwait(false);
@@ -364,9 +385,10 @@ public sealed class Win32InputController : IInputController
                     }
                 });
 
-                if (batch.Count >= 96)
+                if (batch.Count >= 32)
                 {
                     FlushUnicodeBatch();
+                    if (HasUnexpectedFocusSteal()) break;
                 }
             }
 
@@ -587,6 +609,106 @@ public sealed class Win32InputController : IInputController
         }
 
         return Win32Interop.SetForegroundWindow(matched);
+    }
+
+    public bool IsWindowElevated(nint hwnd) => Win32Interop.IsWindowHigherElevation(hwnd);
+
+    public nint GetForegroundWindowHandle() => Win32Interop.GetForegroundWindow();
+
+    public bool TryLaunchAppOrUrl(string target)
+    {
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            return false;
+        }
+
+        string key = target.Trim().ToLowerInvariant();
+        string? launchTarget = key switch
+        {
+            "calculator" or "calc" => "calc.exe",
+            "notepad" => "notepad.exe",
+            "paint" or "ms paint" or "mspaint" => "mspaint.exe",
+            "chrome" or "google chrome" => "chrome.exe",
+            "firefox" => "firefox.exe",
+            "edge" or "microsoft edge" => "msedge.exe",
+            "explorer" or "file explorer" or "files" => "explorer.exe",
+            "settings" or "windows settings" => "ms-settings:",
+            "terminal" or "windows terminal" => "wt.exe",
+            "powershell" => "powershell.exe",
+            "cmd" or "command prompt" => "cmd.exe",
+            "task manager" or "taskmgr" => "taskmgr.exe",
+            "spotify" => "spotify:",
+            "discord" => "discord:",
+            "vs code" or "vscode" or "visual studio code" or "code" => "code",
+            "snipping tool" or "screenshot" => "ms-screenclip:",
+            _ when key.StartsWith("https://", StringComparison.OrdinalIgnoreCase) => target.Trim(),
+            _ => null
+        };
+
+        if (launchTarget is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = launchTarget,
+                UseShellExecute = true
+            });
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool ControlForegroundWindow(string command)
+    {
+        nint hwnd = Win32Interop.GetForegroundWindow();
+        if (hwnd == nint.Zero)
+        {
+            return false;
+        }
+
+        _ = Win32Interop.GetWindowThreadProcessId(hwnd, out uint pid);
+        if (pid == 0 || pid == CurrentPid)
+        {
+            return false;
+        }
+
+        return command.Trim().ToLowerInvariant() switch
+        {
+            "minimize" => Win32Interop.ShowWindow(hwnd, Win32Interop.SW_MINIMIZE),
+            "maximize" => Win32Interop.ShowWindow(hwnd, Win32Interop.SW_MAXIMIZE),
+            "restore" => Win32Interop.ShowWindow(hwnd, Win32Interop.SW_RESTORE),
+            "close" => Win32Interop.PostMessage(hwnd, Win32Interop.WM_SYSCOMMAND, Win32Interop.SC_CLOSE, nint.Zero),
+            _ => false
+        };
+    }
+
+    public bool SendMediaKey(string mediaKey)
+    {
+        ushort vk = mediaKey.Trim().ToLowerInvariant() switch
+        {
+            "mute" => Win32Interop.VK_VOLUME_MUTE,
+            "volume_down" => Win32Interop.VK_VOLUME_DOWN,
+            "volume_up" => Win32Interop.VK_VOLUME_UP,
+            "next" => Win32Interop.VK_MEDIA_NEXT_TRACK,
+            "prev" => Win32Interop.VK_MEDIA_PREV_TRACK,
+            "play_pause" => Win32Interop.VK_MEDIA_PLAY_PAUSE,
+            _ => 0
+        };
+
+        if (vk == 0)
+        {
+            return false;
+        }
+
+        SendVirtualKeyTap(vk);
+        return true;
     }
 
     private void UpdateMistralCursor(int physicalX, int physicalY)

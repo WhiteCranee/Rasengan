@@ -109,4 +109,90 @@ public sealed class ActionRiskClassifierTests
 
         Assert.Equal(RiskLevel.NeedsApproval, _classifier.Assess(click, AgentMode.Act, UiSnapshot.Empty, postBtn, true).Level);
     }
+
+    [Fact]
+    public void AccidentalWindowCloseGuard_BlocksCloseAndAltF4EvenWhenApprovalsDisabled_UnlessUserAsked()
+    {
+        var closeBtn = new UiElementNode(9, "Close", "Button", "Close", true, false, 1880, 0, 40, 32, 990, 15);
+        var clickClose = new AgentAction("c9", ActionKind.Click, MarkId: 9, Reason: "Close");
+        var altF4 = new AgentAction("k9", ActionKind.PressHotkey, Keys: ["Alt", "F4"], Reason: "Close app");
+        var snap = new UiSnapshot("Untitled - Notepad", "notepad", [closeBtn]);
+
+        // Even with requireApprovalForRiskyActions == false, unrequested Close / Alt+F4 MUST be Blocked!
+        RiskAssessment clickBlocked = _classifier.Assess(clickClose, AgentMode.Act, snap, closeBtn, requireApprovalForRiskyActions: false, userPrompt: "Save my note");
+        RiskAssessment altF4Blocked = _classifier.Assess(altF4, AgentMode.Act, snap, null, requireApprovalForRiskyActions: false, userPrompt: "Click File menu");
+        Assert.Equal(RiskLevel.Blocked, clickBlocked.Level);
+        Assert.Equal("AccidentalWindowClose", clickBlocked.Category);
+        Assert.Equal(RiskLevel.Blocked, altF4Blocked.Level);
+        Assert.Equal("AccidentalWindowClose", altF4Blocked.Category);
+
+        // When user explicitly asks to close/exit, allow cleanly!
+        RiskAssessment clickAllowed = _classifier.Assess(clickClose, AgentMode.Act, snap, closeBtn, requireApprovalForRiskyActions: false, userPrompt: "Close Notepad");
+        RiskAssessment altF4Allowed = _classifier.Assess(altF4, AgentMode.Act, snap, null, requireApprovalForRiskyActions: false, userPrompt: "Exit this window");
+        Assert.Equal(RiskLevel.Safe, clickAllowed.Level);
+        Assert.Equal(RiskLevel.Safe, altF4Allowed.Level);
+    }
+
+    [Fact]
+    public void PopupAndAlertWatcher_DistinguishesRealErrorsFromZeroErrorNegations()
+    {
+        Assert.True(PopupAndAlertWatcher.IsAlarmingText("Connection failed: unable to reach server"));
+        Assert.True(PopupAndAlertWatcher.IsAlarmingText("Invalid password, please try again"));
+        Assert.True(PopupAndAlertWatcher.IsAlarmingText("Are you sure you want to continue?"));
+
+        Assert.False(PopupAndAlertWatcher.IsAlarmingText("Build succeeded with 0 errors and 0 warnings"));
+        Assert.False(PopupAndAlertWatcher.IsAlarmingText("Completed without any failures"));
+        Assert.False(PopupAndAlertWatcher.IsAlarmingText("Failed: 0"));
+        Assert.False(PopupAndAlertWatcher.IsAlarmingText("Settings updated successfully"));
+    }
+
+    [Fact]
+    public void UiDisambiguator_AttachesNearestSiblingLabelsToDuplicateButtons()
+    {
+        var elements = new List<UiElementNode>
+        {
+            new(1, "Add to cart", "Button", "btn1", true, false, 600, 100, 110, 32, 340, 108),
+            new(2, "Add to cart", "Button", "btn2", true, false, 600, 220, 110, 32, 340, 220),
+            new(3, "Add to cart", "Button", "btn3", true, false, 600, 340, 110, 32, 340, 330),
+            new(4, "Checkout", "Button", "btnOut", true, false, 900, 500, 120, 36, 500, 480)
+        };
+
+        var anchors = new List<UiTextAnchor>
+        {
+            // Outer container enclosing all buttons should be ignored!
+            new("Shopping Catalog", 0, 0, 1920, 1080),
+            new("Oat milk", 260, 102, 420, 128),
+            new("Espresso beans", 260, 222, 440, 248),
+            new("Matcha tin", 260, 342, 410, 368)
+        };
+
+        List<UiElementNode> labeled = UiDisambiguator.AttachDuplicateContextLabels(elements, anchors);
+
+        Assert.Equal("Oat milk", labeled[0].ContextLabel);
+        Assert.Equal("Espresso beans", labeled[1].ContextLabel);
+        Assert.Equal("Matcha tin", labeled[2].ContextLabel);
+        Assert.Null(labeled[3].ContextLabel); // Unique button needs no extra disambiguation
+    }
+
+    [Fact]
+    public void UiSnapshot_SubstantiveFingerprint_IgnoresDeadButtonFocus_TracksInputFocusValueAndState()
+    {
+        var baseBtn = new UiElementNode(1, "Submit", "Button", "b1", true, false, 100, 100, 80, 30, 100, 100, ValuePreview: null, State: null, IsFocused: false);
+        var focusedDeadBtn = baseBtn with { IsFocused = true };
+        var toggledCheckbox = new UiElementNode(2, "Dark mode", "CheckBox", "cb1", true, false, 100, 150, 80, 30, 100, 150, State: "off");
+        var toggledCheckboxOn = toggledCheckbox with { State = "on" };
+        var inputBox = new UiElementNode(3, "Search", "Edit", "ed1", true, false, 100, 200, 180, 30, 100, 200, ValuePreview: "", IsFocused: false);
+        var inputBoxTyped = inputBox with { ValuePreview = "rasengan", IsFocused = true };
+
+        var snapBase = new UiSnapshot("App", "app", [baseBtn, toggledCheckbox, inputBox]);
+        var snapDeadBtnClick = new UiSnapshot("App", "app", [focusedDeadBtn, toggledCheckbox, inputBox]);
+        var snapToggle = new UiSnapshot("App", "app", [baseBtn, toggledCheckboxOn, inputBox]);
+        var snapTyped = new UiSnapshot("App", "app", [baseBtn, toggledCheckbox, inputBoxTyped]);
+
+        // Clicking a dead button that only gained focus does NOT change substantive fingerprint!
+        Assert.Equal(snapBase.ComputeSubstantiveFingerprint(), snapDeadBtnClick.ComputeSubstantiveFingerprint());
+        // Toggling a checkbox or typing into an Edit box DOES change substantive fingerprint!
+        Assert.NotEqual(snapBase.ComputeSubstantiveFingerprint(), snapToggle.ComputeSubstantiveFingerprint());
+        Assert.NotEqual(snapBase.ComputeSubstantiveFingerprint(), snapTyped.ComputeSubstantiveFingerprint());
+    }
 }

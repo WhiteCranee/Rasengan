@@ -374,6 +374,30 @@
                     </StackPanel>
                 </Border>
 
+                <!-- Provider Preset + OpenAI-Compatible Base URL -->
+                <Grid Margin="0,0,0,9">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="128" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Margin="0,0,6,0">
+                        <TextBlock Text="AI Provider" Foreground="{StaticResource TextMutedBrush}" FontSize="10.5" Margin="0,0,0,3" />
+                        <ComboBox x:Name="ProviderPresetCombo" Height="28" FontSize="11.5" SelectionChanged="OnProviderPresetChanged" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Margin="3,0,0,0">
+                        <TextBlock Text="API Base URL (Mistral / OpenRouter / OpenAI / Ollama)" Foreground="{StaticResource TextMutedBrush}" FontSize="10.5" Margin="0,0,0,3" />
+                        <TextBox x:Name="ApiBaseUrlBox"
+                                 Height="28"
+                                 Background="#FF0D1117"
+                                 Foreground="White"
+                                 BorderBrush="#33FFFFFF"
+                                 BorderThickness="1"
+                                 Padding="6,4"
+                                 FontSize="11"
+                                 VerticalContentAlignment="Center" />
+                    </StackPanel>
+                </Grid>
+
                 <!-- Mode + Vision + Reasoning -->
                 <UniformGrid Columns="3" Margin="0,0,0,9">
                     <StackPanel Margin="0,0,6,0">
@@ -381,8 +405,8 @@
                         <ComboBox x:Name="ModeCombo" Height="28" FontSize="11.5" />
                     </StackPanel>
                     <StackPanel Margin="3,0,3,0">
-                        <TextBlock Text="Mistral Brain" Foreground="{StaticResource TextMutedBrush}" FontSize="10.5" Margin="0,0,0,3" />
-                        <ComboBox x:Name="VisionModelCombo" Height="28" FontSize="11.5" />
+                        <TextBlock Text="Vision Model" Foreground="{StaticResource TextMutedBrush}" FontSize="10.5" Margin="0,0,0,3" />
+                        <ComboBox x:Name="VisionModelCombo" Height="28" FontSize="11.5" IsEditable="True" />
                     </StackPanel>
                     <StackPanel Margin="6,0,0,0">
                         <TextBlock Text="Reasoning" Foreground="{StaticResource TextMutedBrush}" FontSize="10.5" Margin="0,0,0,3" />
@@ -537,6 +561,8 @@
 
                 <!-- Quick Toggles -->
                 <WrapPanel Margin="0,0,0,8">
+                    <CheckBox x:Name="SmartTextFirstCheck" Content="Smart Text-First Vision (2-3× faster)" Foreground="#FF6EE7B7" FontWeight="SemiBold" Margin="0,0,14,4" FontSize="11.5" />
+                    <CheckBox x:Name="VerifyBeforeDoneCheck" Content="Verify Actions Before Done" Foreground="#FF7DF9FF" FontWeight="SemiBold" Margin="0,0,14,4" FontSize="11.5" />
                     <CheckBox x:Name="ShowShortChatCheck" Content="Side One-Liner Status" Foreground="#FF7DF9FF" FontWeight="SemiBold" Margin="0,0,14,4" FontSize="11.5" />
                     <CheckBox x:Name="VoiceOutputCheck" Content="Spoken Voice Replies (TTS)" Foreground="White" Margin="0,0,14,4" FontSize="11.5" />
                     <CheckBox x:Name="VisibleInObsCheck" Content="Visible in OBS / Recordings" Foreground="White" Margin="0,0,14,4" FontSize="11.5" />

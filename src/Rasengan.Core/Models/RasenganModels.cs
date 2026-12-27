@@ -46,6 +46,7 @@ public enum ActionKind
     Scroll,
     FocusWindow,
     ZoomRegion,
+    Look,
     Annotate,
     ClearAnnotations,
     Wait,
@@ -85,7 +86,8 @@ public sealed record ScreenFrame(
     int CapturedHeight,
     DateTimeOffset CapturedAtUtc,
     ulong ContentHash,
-    bool IsKeyframe);
+    bool IsKeyframe,
+    ulong RawPixelHash = 0);
 
 public sealed record CursorOverlayInfo(
     int? MistralNormX,
@@ -106,7 +108,10 @@ public sealed record UiElementNode(
     int Height,
     int NormalizedX,
     int NormalizedY,
-    string? ValuePreview = null)
+    string? ValuePreview = null,
+    string? State = null,
+    bool IsFocused = false,
+    string? ContextLabel = null)
 {
     public int CenterX => Left + (Width / 2);
     public int CenterY => Top + (Height / 2);
@@ -116,9 +121,46 @@ public sealed record UiSnapshot(
     string ActiveWindowTitle,
     string ActiveProcessName,
     IReadOnlyList<UiElementNode> Elements,
-    ulong StateFingerprint = 0)
+    ulong StateFingerprint = 0,
+    nint WindowHandle = 0,
+    bool IsForegroundElevated = false,
+    bool IsReadable = true,
+    IReadOnlyList<string>? VisibleAlerts = null)
 {
+    private static readonly HashSet<string> ActionableControlTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Button", "CheckBox", "ComboBox", "Edit", "Hyperlink", "ListItem",
+        "MenuItem", "RadioButton", "Slider", "Spinner", "TabItem", "TreeItem", "SplitButton"
+    };
+
+    private static readonly HashSet<string> InputControlTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Edit", "ComboBox", "Document", "Spinner"
+    };
+
+    private static readonly HashSet<string> FrameButtonNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Minimize", "Minimise", "Maximize", "Maximise", "Restore", "Close",
+        "Close window", "Close button", "System", "Help", "Context help"
+    };
+
     public static UiSnapshot Empty { get; } = new(string.Empty, string.Empty, Array.Empty<UiElementNode>(), 0);
+
+    public UiElementNode? FocusedElement
+    {
+        get
+        {
+            for (int i = 0; i < Elements.Count; i++)
+            {
+                if (Elements[i].IsFocused)
+                {
+                    return Elements[i];
+                }
+            }
+
+            return null;
+        }
+    }
 
     public UiElementNode? FindByMarkId(int markId)
     {
@@ -133,6 +175,42 @@ public sealed record UiSnapshot(
         return null;
     }
 
+    /// <summary>
+    /// True when the foreground window exposes a rich native accessibility tree (&gt;= 8 named non-frame actionable controls),
+    /// enabling fast text-first UIA control without uploading a full screenshot on every step.
+    /// </summary>
+    public bool HasRichActionableTree(int minimumControls = 8)
+    {
+        if (!IsReadable || IsForegroundElevated || Elements.Count < minimumControls)
+        {
+            return false;
+        }
+
+        int count = 0;
+        for (int i = 0; i < Elements.Count; i++)
+        {
+            UiElementNode el = Elements[i];
+            if (!ActionableControlTypes.Contains(el.ControlType))
+            {
+                continue;
+            }
+
+            string trimmed = el.Name.Trim();
+            if (trimmed.Length == 0 || FrameButtonNames.Contains(trimmed))
+            {
+                continue;
+            }
+
+            count++;
+            if (count >= minimumControls)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public ulong ComputeFingerprint()
     {
         if (StateFingerprint != 0)
@@ -140,12 +218,29 @@ public sealed record UiSnapshot(
             return StateFingerprint;
         }
 
+        return ComputeHashInternal(includeNonInputFocus: true);
+    }
+
+    /// <summary>
+    /// Fingerprint for post-action change verification. Deliberately excludes keyboard focus on buttons/links
+    /// (clicking a dead button still focuses it without accomplishing anything), while tracking focus on text inputs,
+    /// control values, toggle/selection/expand states, window handle/title, and visible alerts.
+    /// </summary>
+    public ulong ComputeSubstantiveFingerprint() => ComputeHashInternal(includeNonInputFocus: false);
+
+    private ulong ComputeHashInternal(bool includeNonInputFocus)
+    {
         const ulong offset = 14695981039346656037UL;
         const ulong prime = 1099511628211UL;
         ulong h = offset;
 
-        void MixString(string s)
+        void MixString(string? s)
         {
+            if (string.IsNullOrEmpty(s))
+            {
+                return;
+            }
+
             for (int i = 0; i < s.Length; i++)
             {
                 h ^= s[i];
@@ -155,15 +250,39 @@ public sealed record UiSnapshot(
 
         MixString(ActiveProcessName);
         MixString(ActiveWindowTitle);
+        h ^= (ulong)WindowHandle.ToInt64();
+        h *= prime;
+        h ^= IsReadable ? 1UL : 0UL;
+        h *= prime;
         h ^= (ulong)Elements.Count;
         h *= prime;
 
         for (int i = 0; i < Elements.Count; i++)
         {
             UiElementNode el = Elements[i];
+            MixString(el.ControlType);
             MixString(el.Name);
+            MixString(el.ValuePreview);
+            MixString(el.State);
+            MixString(el.ContextLabel);
+            h ^= el.IsEnabled ? 0x55UL : 0xAAUL;
+            h *= prime;
+            if (el.IsFocused && (includeNonInputFocus || InputControlTypes.Contains(el.ControlType)))
+            {
+                h ^= 0xF0C5UL;
+                h *= prime;
+            }
+
             h ^= (ulong)((el.NormalizedX << 10) ^ el.NormalizedY);
             h *= prime;
+        }
+
+        if (VisibleAlerts is { Count: > 0 })
+        {
+            for (int i = 0; i < VisibleAlerts.Count; i++)
+            {
+                MixString(VisibleAlerts[i]);
+            }
         }
 
         return h == 0 ? 1UL : h;
@@ -275,6 +394,8 @@ public sealed record AgentStatusUpdate(
 
 public sealed class RasenganSettings
 {
+    public string ProviderPreset { get; set; } = "Mistral";
+    public string ApiBaseUrl { get; set; } = "https://api.mistral.ai";
     public string VisionModel { get; set; } = "mistral-5-flash";
     public string SttModel { get; set; } = "voxtral-mini-transcribe-realtime-3-1";
     public string TtsModel { get; set; } = "voxtral-mini-tts-3-1";
@@ -284,7 +405,7 @@ public sealed class RasenganSettings
     public AgentMode Mode { get; set; } = AgentMode.Act;
     public VoiceActivationMode ActivationMode { get; set; } = VoiceActivationMode.WakeWordOnly;
     public string WakePhrase { get; set; } = "activate";
-    public int SettingsSchemaVersion { get; set; } = 9;
+    public int SettingsSchemaVersion { get; set; } = 10;
     public bool SubscriptionOnlyMode { get; set; } = true;
     public long LocalMonthlyTokenCap { get; set; } = 0; // 0 = enforce server-side Mistral subscription cap (HTTP 402) only
     public int IdleMicDisconnectSeconds { get; set; } = 12;
@@ -296,6 +417,8 @@ public sealed class RasenganSettings
     public int MonitorIndex { get; set; } = 0;
     public int MaxStepsPerTurn { get; set; } = 24;
     public bool RequireApprovalForRiskyActions { get; set; } = false;
+    public bool SmartTextFirstVision { get; set; } = true;
+    public bool VerifyActionsBeforeDone { get; set; } = true;
     public int CaptureMaxDimension { get; set; } = 1024;
     public int JpegQuality { get; set; } = 64;
     public bool ShowScreenAura { get; set; } = false;
@@ -304,6 +427,31 @@ public sealed class RasenganSettings
     public bool VisibleInObs { get; set; } = true;
     public double? SavedOrbLeft { get; set; }
     public double? SavedOrbTop { get; set; }
+
+    [JsonIgnore]
+    public static IReadOnlyList<string> AvailableProviderPresets { get; } =
+    [
+        "Mistral",
+        "OpenRouter",
+        "OpenAI",
+        "DeepSeek",
+        "Groq",
+        "Ollama",
+        "LM Studio",
+        "Custom"
+    ];
+
+    public static (string BaseUrl, string DefaultModel) GetProviderPresetDefaults(string preset) =>
+        (preset ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "openrouter" => ("https://openrouter.ai/api", "mistralai/mistral-small-3.2-24b-instruct"),
+            "openai" => ("https://api.openai.com", "gpt-4o-mini"),
+            "deepseek" => ("https://api.deepseek.com", "deepseek-chat"),
+            "groq" => ("https://api.groq.com/openai", "meta-llama/llama-4-scout-17b-16e-instruct"),
+            "ollama" => ("http://127.0.0.1:11434", "qwen2.5vl:7b"),
+            "lm studio" or "lmstudio" => ("http://127.0.0.1:1234", "local-model"),
+            _ => ("https://api.mistral.ai", "mistral-5-flash")
+        };
 
     [JsonIgnore]
     public static IReadOnlyList<string> AvailableVisionModels { get; } =
@@ -330,6 +478,8 @@ public sealed class RasenganSettings
 
     public RasenganSettings Clone() => new()
     {
+        ProviderPreset = ProviderPreset,
+        ApiBaseUrl = ApiBaseUrl,
         VisionModel = VisionModel,
         SttModel = SttModel,
         TtsModel = TtsModel,
@@ -351,6 +501,8 @@ public sealed class RasenganSettings
         MonitorIndex = MonitorIndex,
         MaxStepsPerTurn = MaxStepsPerTurn,
         RequireApprovalForRiskyActions = RequireApprovalForRiskyActions,
+        SmartTextFirstVision = SmartTextFirstVision,
+        VerifyActionsBeforeDone = VerifyActionsBeforeDone,
         CaptureMaxDimension = CaptureMaxDimension,
         JpegQuality = JpegQuality,
         ShowScreenAura = ShowScreenAura,

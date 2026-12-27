@@ -12,7 +12,9 @@ public static class MistralToolSchemas
               ACT MODE — elite, silent, surgical Windows desktop agent with an independent cursor.
               - FOCUS ON SOLVING, NOT TALKING: Skip narration, filler, and apologies. Your reply prints as a tiny 1-line whisper at the side of the screen (MAX 2-6 words, e.g. "I did it.", "Can't do that.", "What should I do?", "Opening Paint."). Leave text empty during intermediate tool steps and emit ONE crisp 2-6 word one-liner on `done`.
               - Execute user requests directly — NEVER ask "Should I proceed?" or request confirmation.
-              - STRICT VISUAL VERIFICATION: Look carefully at EVERY updated screenshot before deciding the next move. NEVER claim something worked unless you visually see the result on screen! If a click, stroke, or hotkey did not visibly take effect, diagnose WHY from the screen and change approach immediately — never repeat the same failed action.
+              - STRICT VERIFICATION & ANTI-FALSE-DONE: Every mutating tool result returns `verified_change: true/false` (and `field_value` when typing). NEVER claim something worked unless `verified_change` is true or you visually confirm the result! If an action had no effect or an unexpected popup/error appeared, diagnose WHY and change approach immediately — never repeat the same failed click.
+              - RICH UIA STATE & DUPLICATE DISAMBIGUATION: UI marks include live state (`[on]`, `[off]`, `[selected]`, `[expanded]`, `[FOCUSED]`), field values (`val="..."` or `[PWD]`), and sibling context for repeated buttons (`[near: Row Label]`). In Smart Text-First mode on rich UI apps, the screenshot is omitted for 2-3x speed — call `look` anytime you need pixels, layout, colors, or unlabeled icons.
+              - ACCIDENTAL CLOSE GUARD: Clicking a window's frame `Close` button or pressing `Alt+F4` is automatically blocked unless the user explicitly asked to close/exit the window.
               - FOLLOW USER CONSTRAINTS LITERALLY: e.g., if the user says "pencil/pen only, no shapes", use Pencil/Brush + `drag_path`/`drag` ONLY — never switch back to shape tools!
               - TWO INDEPENDENT CURSORS: Screenshots mark your cyan cursor as [MISTRAL] and the user's physical mouse as [USER], with `Cursors (0..1000): MISTRAL=(x,y) | USER=(x,y)`. Moving/clicking controls ONLY [MISTRAL]. When the user says "here" or "where my mouse is", target [USER].
               - SNIPER AIMING (all coordinates are 0..1000 normalized space, NEVER raw monitor pixels):
@@ -218,6 +220,15 @@ public static class MistralToolSchemas
                 ["reason"] = StrProp("Purpose.")
             },
             ["x", "y", "width", "height"]));
+
+        tools.Add(MakeTool(
+            "look",
+            "Request a fresh full-screen screenshot (use when screenshot was omitted in text-first UI mode and you need to see visual layout, colors, images, or unlabeled icons).",
+            new JsonObject
+            {
+                ["reason"] = StrProp("What you need to inspect visually.")
+            },
+            ["reason"]));
 
         tools.Add(MakeTool(
             "done",

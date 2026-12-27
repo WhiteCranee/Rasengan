@@ -61,7 +61,23 @@ public static class Win32Interop
     public const uint KEYEVENTF_KEYUP = 0x0002;
     public const uint KEYEVENTF_UNICODE = 0x0004;
 
+    public const int SW_MAXIMIZE = 3;
+    public const int SW_MINIMIZE = 6;
     public const int SW_RESTORE = 9;
+    public const uint WM_SYSCOMMAND = 0x0112;
+    public const nint SC_CLOSE = 0xF060;
+
+    public const ushort VK_VOLUME_MUTE = 0xAD;
+    public const ushort VK_VOLUME_DOWN = 0xAE;
+    public const ushort VK_VOLUME_UP = 0xAF;
+    public const ushort VK_MEDIA_NEXT_TRACK = 0xB0;
+    public const ushort VK_MEDIA_PREV_TRACK = 0xB1;
+    public const ushort VK_MEDIA_PLAY_PAUSE = 0xB3;
+
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    public const uint TOKEN_QUERY = 0x0008;
+    public const int TokenElevation = 20;
+
     public const uint GA_ROOT = 2;
     public const uint GW_HWNDPREV = 3;
     public const uint MONITOR_DEFAULTTONEAREST = 2;
@@ -147,6 +163,93 @@ public static class Win32Interop
         public uint dwFlags;
         public uint time;
         public nint dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct TOKEN_ELEVATION
+    {
+        public uint TokenIsElevated;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern nint OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool OpenProcessToken(nint processHandle, uint desiredAccess, out nint tokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetTokenInformation(
+        nint tokenHandle,
+        int tokenInformationClass,
+        out TOKEN_ELEVATION tokenInformation,
+        int tokenInformationLength,
+        out int returnLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CloseHandle(nint hObject);
+
+    private static readonly Lazy<bool> CurrentProcessElevatedLazy =
+        new(() => IsProcessElevated((uint)Environment.ProcessId));
+
+    public static bool IsCurrentProcessElevated() => CurrentProcessElevatedLazy.Value;
+
+    public static bool IsProcessElevated(uint pid)
+    {
+        if (pid == 0)
+        {
+            return false;
+        }
+
+        nint hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (hProcess == nint.Zero)
+        {
+            // ERROR_ACCESS_DENIED (5) when opening another process with QUERY_LIMITED often indicates elevated/protected process
+            return Marshal.GetLastWin32Error() == 5;
+        }
+
+        nint hToken = nint.Zero;
+        try
+        {
+            if (!OpenProcessToken(hProcess, TOKEN_QUERY, out hToken))
+            {
+                return Marshal.GetLastWin32Error() == 5;
+            }
+
+            if (GetTokenInformation(hToken, TokenElevation, out TOKEN_ELEVATION elev, Marshal.SizeOf<TOKEN_ELEVATION>(), out _))
+            {
+                return elev.TokenIsElevated != 0;
+            }
+
+            return false;
+        }
+        finally
+        {
+            if (hToken != nint.Zero) CloseHandle(hToken);
+            CloseHandle(hProcess);
+        }
+    }
+
+    /// <summary>
+    /// Returns true when the target window belongs to an Administrator/elevated process while Rasengan is running
+    /// at standard privilege (meaning Windows UIPI will silently drop SendInput events).
+    /// </summary>
+    public static bool IsWindowHigherElevation(nint hwnd)
+    {
+        if (hwnd == nint.Zero || IsCurrentProcessElevated())
+        {
+            return false;
+        }
+
+        _ = GetWindowThreadProcessId(hwnd, out uint pid);
+        if (pid == 0 || pid == (uint)Environment.ProcessId)
+        {
+            return false;
+        }
+
+        return IsProcessElevated(pid);
     }
 
     [DllImport("user32.dll", SetLastError = true)]

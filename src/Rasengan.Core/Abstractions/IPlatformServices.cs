@@ -72,6 +72,12 @@ public interface IInputController
 
     bool FocusWindow(string query);
 
+    bool IsWindowElevated(nint hwnd) => false;
+    bool TryLaunchAppOrUrl(string target) => false;
+    bool ControlForegroundWindow(string command) => false;
+    bool SendMediaKey(string mediaKey) => false;
+    nint GetForegroundWindowHandle() => nint.Zero;
+
     (int X, int Y)? GetAgentCursorPosition() => null;
     (int X, int Y)? GetUserCursorPosition() => null;
     void InitializeAgentCursor(int physicalX, int physicalY) { }
@@ -165,12 +171,14 @@ public interface IMistralVisionClient
         IReadOnlyList<MistralMessage> messages,
         Action<string>? onTextDelta,
         CancellationToken ct,
-        string? reasoningEffort = "low");
+        string? reasoningEffort = "low",
+        string? baseUrlOverride = null);
 
     Task<ConnectionCheckResult> VerifyConnectionAsync(
         string apiKey,
         string requestedModel,
-        CancellationToken ct);
+        CancellationToken ct,
+        string? baseUrlOverride = null);
 }
 
 public interface IVoxtralSttClient : IAsyncDisposable

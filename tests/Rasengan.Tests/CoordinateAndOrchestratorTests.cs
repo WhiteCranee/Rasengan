@@ -845,6 +845,212 @@ public sealed class CoordinateAndOrchestratorTests
         await fx.Orchestrator.DisposeAsync();
     }
 
+    [Fact]
+    public async Task Orchestrator_DeadClickWithBatchedDone_DefersDoneAndForcesFreshScreenshot()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        // Simulate a missed/dead click where neither screen pixels nor UI controls change!
+        fx.Screen.FreezeHash = true;
+
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [
+                new AgentAction("c1", ActionKind.Click, MarkId: 1, Reason: "Click Search"),
+                new AgentAction("d1", ActionKind.Done, Summary: "Premature done")
+            ],
+            "tool_calls"));
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [new AgentAction("d2", ActionKind.Done, Summary: "Fixed after check.")],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Click search");
+        await WaitUntilAsync(() => fx.Vision.CallCount == 2 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        // Turn 1's batched done MUST have been deferred with verified_change:false, forcing Turn 2 with a fresh screenshot!
+        MistralMessage clickRes = fx.Vision.LastMessages!.First(static m => m.Role == "tool" && m.ToolCallId == "c1");
+        MistralMessage doneRes = fx.Vision.LastMessages!.First(static m => m.Role == "tool" && m.ToolCallId == "d1");
+        MistralMessage turn2Obs = fx.Vision.LastMessages!.Last(static m => m.Role == "user");
+
+        Assert.Contains("\"verified_change\":false", clickRes.Text);
+        Assert.Contains("\"deferred\":true", doneRes.Text);
+        Assert.NotNull(turn2Obs.ImageJpeg);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_DeadClickWithCursorMoveChangingCompositeHash_StillUsesRawPixelHashToCatchDeadClick()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        // Simulate real desktop behavior: cursor overlay moves so composite ContentHash changes,
+        // while actual desktop pixels (RawPixelHash) stay identical (dead click on whitespace)!
+        fx.Screen.UseSeparateRawPixelHash = true;
+        fx.Screen.FreezeRawPixelHash = true;
+
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [
+                new AgentAction("c1", ActionKind.Click, X: 700, Y: 700, Reason: "Click empty spot"),
+                new AgentAction("d1", ActionKind.Done, Summary: "Premature")
+            ],
+            "tool_calls"));
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [new AgentAction("d2", ActionKind.Done, Summary: "Retried cleanly.")],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Click the option");
+        await WaitUntilAsync(() => fx.Vision.CallCount == 2 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        MistralMessage clickRes = fx.Vision.LastMessages!.First(static m => m.Role == "tool" && m.ToolCallId == "c1");
+        MistralMessage doneRes = fx.Vision.LastMessages!.First(static m => m.Role == "tool" && m.ToolCallId == "d1");
+        Assert.Contains("\"verified_change\":false", clickRes.Text);
+        Assert.Contains("\"deferred\":true", doneRes.Text);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_UnexpectedPopupMidBatch_HaltsRemainingActionsAndAlertsModel()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Uia.Snapshot = new UiSnapshot(
+            "Document.txt - Notepad",
+            "notepad",
+            [new UiElementNode(1, "Save", "Button", "btnSave", true, false, 100, 100, 80, 32, 80, 100)],
+            WindowHandle: new nint(1001));
+
+        // When Save is clicked, simulate a surprise modal popup dialog appearing!
+        fx.Input.OnMutate = () =>
+        {
+            fx.Screen.BumpHash();
+            fx.Uia.Snapshot = new UiSnapshot(
+                "Confirm Save As",
+                "notepad",
+                [
+                    new UiElementNode(1, "Yes", "Button", "btnYes", true, false, 400, 400, 80, 32, 230, 380),
+                    new UiElementNode(2, "No", "Button", "btnNo", true, false, 500, 400, 80, 32, 280, 380)
+                ],
+                WindowHandle: new nint(2002),
+                VisibleAlerts: ["Document.txt already exists. Are you sure you want to replace it?"]);
+        };
+
+        // Model batched Click Save + TypeText + Done
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [
+                new AgentAction("c1", ActionKind.Click, MarkId: 1, Reason: "Click Save"),
+                new AgentAction("t1", ActionKind.TypeText, Text: "extra text", Reason: "Keep typing"),
+                new AgentAction("d1", ActionKind.Done, Summary: "Saved")
+            ],
+            "tool_calls"));
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [new AgentAction("d2", ActionKind.Done, Summary: "Handled popup.")],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Save document and type extra text");
+        await WaitUntilAsync(() => fx.Vision.CallCount == 2 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        // Watcher MUST have halted TypeText and Done so text never typed blindly into the dialog!
+        Assert.Single(fx.Input.Clicks);
+        Assert.Empty(fx.Input.TypedTexts);
+
+        MistralMessage abortedType = fx.Vision.LastMessages!.First(static m => m.Role == "tool" && m.ToolCallId == "t1");
+        MistralMessage turn2Obs = fx.Vision.LastMessages!.Last(static m => m.Role == "user");
+        Assert.Contains("\"aborted_by_watcher\":true", abortedType.Text);
+        Assert.Contains("[WATCHER ALERT]", turn2Obs.Text);
+        Assert.NotNull(turn2Obs.ImageJpeg);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_ElevatedAdminWindow_BlocksWin32InputAndReportsUipiError()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        fx.Uia.Snapshot = new UiSnapshot(
+            "Administrator: Task Manager",
+            "Taskmgr",
+            [new UiElementNode(1, "End task", "Button", "btnEnd", true, false, 800, 900, 100, 36, 440, 850)],
+            WindowHandle: new nint(5555),
+            IsForegroundElevated: true);
+
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [new AgentAction("c1", ActionKind.Click, MarkId: 1, Reason: "End task")],
+            "tool_calls"));
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [new AgentAction("d1", ActionKind.Done, Summary: "Needs Admin.")],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Click End task");
+        await WaitUntilAsync(() => fx.Vision.CallCount == 2 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        Assert.Empty(fx.Input.Clicks);
+        MistralMessage clickRes = fx.Vision.LastMessages!.First(static m => m.Role == "tool" && m.ToolCallId == "c1");
+        Assert.Contains("\"elevated_window\":true", clickRes.Text);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_SmartTextFirstVision_SkipsScreenshotOnRichUiAndAttachesOnLookOrVisualPrompt()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+        var richElements = Enumerable.Range(1, 10)
+            .Select(i => new UiElementNode(i, $"Item {i}", "Button", $"btn{i}", true, false, 100, i * 40, 120, 30, 80, i * 35))
+            .ToList();
+        fx.Uia.Snapshot = new UiSnapshot("Account Settings", "chrome", richElements);
+
+        // Turn 1: non-visual command on rich 10-control UI -> screenshot omitted! Model calls look() -> Turn 2 attaches screenshot!
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [new AgentAction("l1", ActionKind.Look, Reason: "Inspect layout")],
+            "tool_calls"));
+        fx.Vision.EnqueueTurn(new MistralTurnResult(
+            string.Empty,
+            [new AgentAction("d1", ActionKind.Done, Summary: "Checked.")],
+            "tool_calls"));
+
+        await fx.Orchestrator.SubmitUserPromptAsync("Click Item 3");
+        await WaitUntilAsync(() => fx.Vision.CallCount == 2 && fx.Orchestrator.CurrentPhase == AgentPhase.Idle);
+
+        List<MistralMessage> userMsgs = fx.Vision.LastMessages!.Where(static m => m.Role == "user").ToList();
+        Assert.Equal(2, userMsgs.Count);
+        Assert.Null(userMsgs[0].ImageJpeg);
+        Assert.Contains("Text-first UIA mode", userMsgs[0].Text);
+        Assert.NotNull(userMsgs[1].ImageJpeg);
+
+        // Visual prompt on same rich UI MUST attach screenshot immediately!
+        Assert.True(RasenganOrchestrator.ShouldAttachScreenshot(true, fx.Uia.Snapshot, "Draw a blue circle here", false));
+        Assert.False(RasenganOrchestrator.ShouldAttachScreenshot(true, fx.Uia.Snapshot, "Click Item 3", false));
+        await fx.Orchestrator.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Orchestrator_ExpandedLocalFastPathReflexes_LaunchAppsControlWindowsAndMediaWithZeroApiCalls()
+    {
+        var fx = new OrchestratorFixture(AgentMode.Act);
+
+        fx.Stt.SimulateTranscriptCompleted("open calculator");
+        await WaitUntilAsync(() => fx.Input.LaunchedTargets.Count == 1);
+
+        fx.Stt.SimulateTranscriptCompleted("minimize window");
+        await WaitUntilAsync(() => fx.Input.WindowCommands.Count == 1);
+
+        fx.Stt.SimulateTranscriptCompleted("volume up");
+        await WaitUntilAsync(() => fx.Input.MediaKeys.Count == 1);
+
+        fx.Stt.SimulateTranscriptCompleted("redo");
+        await WaitUntilAsync(() => fx.Input.Hotkeys.Count == 1);
+
+        Assert.Equal(0, fx.Vision.CallCount);
+        Assert.Equal("calculator", fx.Input.LaunchedTargets[0]);
+        Assert.Equal("minimize", fx.Input.WindowCommands[0]);
+        Assert.Equal("volume_up", fx.Input.MediaKeys[0]);
+        Assert.Equal(["Ctrl", "Y"], fx.Input.Hotkeys[0]);
+        await fx.Orchestrator.DisposeAsync();
+    }
+
     private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs = 4000)
     {
         DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
@@ -896,20 +1102,40 @@ public sealed class CoordinateAndOrchestratorTests
 
             Orchestrator = new RasenganOrchestrator(
                 Screen, Uia, Input, Overlay, Audio, Vision, Stt, Tts, secretStore, settingsStore, usageStore: usageStore, wakeWordDetector: WakeWord);
+
+            // Model realistic desktop screen mutations when input actions fire (unless a test sets Screen.FreezeHash = true)
+            Input.OnMutate = () => Screen.BumpHash();
         }
     }
 
     private sealed class FakeScreenCapturer : IScreenCapturer
     {
         private readonly MonitorBounds _mon = new(0, "PRIMARY", 0, 0, 1920, 1080, 1.0, true);
+        private ulong _currentHash = 12345UL;
+        private ulong _rawPixelHash = 999001UL;
+        public bool FreezeHash { get; set; }
+        public bool UseSeparateRawPixelHash { get; set; }
+        public bool FreezeRawPixelHash { get; set; }
         public int CaptureCount { get; private set; }
         public CursorOverlayInfo? LastCursorInfo { get; private set; }
+        public void BumpHash()
+        {
+            if (!FreezeHash)
+            {
+                _currentHash++;
+            }
+
+            if (!FreezeRawPixelHash)
+            {
+                _rawPixelHash++;
+            }
+        }
         public IReadOnlyList<MonitorBounds> GetMonitors() => [_mon];
         public ScreenFrame? CaptureFrame(int monitorIndex, int maxDimension, int jpegQuality, bool forceKeyframe = false, UiSnapshot? visualMarks = null, CursorOverlayInfo? cursorInfo = null)
         {
             CaptureCount++;
             LastCursorInfo = cursorInfo;
-            return new([0xFF, 0xD8, 0xFF, 0xD9], _mon, 1280, 720, DateTimeOffset.UtcNow, 12345UL, forceKeyframe);
+            return new([0xFF, 0xD8, 0xFF, 0xD9], _mon, 1280, 720, DateTimeOffset.UtcNow, _currentHash, forceKeyframe, RawPixelHash: UseSeparateRawPixelHash ? _rawPixelHash : 0UL);
         }
         public byte[]? CaptureCroppedRegion(int monitorIndex, int normX, int normY, int normWidth, int normHeight, int jpegQuality) =>
             [0xFF, 0xD8, 0xFF, 0xD9];
@@ -948,6 +1174,11 @@ public sealed class CoordinateAndOrchestratorTests
         public List<(int X, int Y, MouseButtonKind Button, int Count)> Clicks { get; } = new();
         public List<IReadOnlyList<string>> Hotkeys { get; } = new();
         public List<IReadOnlyList<(int X, int Y)>> DragPaths { get; } = new();
+        public List<string> TypedTexts { get; } = new();
+        public List<string> LaunchedTargets { get; } = new();
+        public List<string> WindowCommands { get; } = new();
+        public List<string> MediaKeys { get; } = new();
+        public Action? OnMutate { get; set; }
         public (int X, int Y)? AgentCursorPos { get; set; }
         public (int X, int Y)? UserCursorPos { get; set; } = (384, 216);
 
@@ -959,22 +1190,41 @@ public sealed class CoordinateAndOrchestratorTests
         public Task ClickAsync(int physicalX, int physicalY, MouseButtonKind button, int clickCount, bool smoothGlide, CancellationToken ct)
         {
             Clicks.Add((physicalX, physicalY, button, clickCount));
+            OnMutate?.Invoke();
             return Task.CompletedTask;
         }
-        public Task DragAsync(int startX, int startY, int endX, int endY, bool smoothGlide, CancellationToken ct) => Task.CompletedTask;
+        public Task DragAsync(int startX, int startY, int endX, int endY, bool smoothGlide, CancellationToken ct)
+        {
+            OnMutate?.Invoke();
+            return Task.CompletedTask;
+        }
         public Task DragPathAsync(IReadOnlyList<(int X, int Y)> physicalPoints, CancellationToken ct)
         {
             DragPaths.Add(physicalPoints);
+            OnMutate?.Invoke();
             return Task.CompletedTask;
         }
-        public Task TypeTextAsync(string text, CancellationToken ct) => Task.CompletedTask;
+        public Task TypeTextAsync(string text, CancellationToken ct)
+        {
+            TypedTexts.Add(text);
+            OnMutate?.Invoke();
+            return Task.CompletedTask;
+        }
         public Task PressHotkeyAsync(IReadOnlyList<string> keys, CancellationToken ct)
         {
             Hotkeys.Add(keys);
+            OnMutate?.Invoke();
             return Task.CompletedTask;
         }
-        public Task ScrollAsync(int physicalX, int physicalY, int deltaX, int deltaY, CancellationToken ct) => Task.CompletedTask;
+        public Task ScrollAsync(int physicalX, int physicalY, int deltaX, int deltaY, CancellationToken ct)
+        {
+            OnMutate?.Invoke();
+            return Task.CompletedTask;
+        }
         public bool FocusWindow(string query) => true;
+        public bool TryLaunchAppOrUrl(string target) { LaunchedTargets.Add(target); return true; }
+        public bool ControlForegroundWindow(string command) { WindowCommands.Add(command); return true; }
+        public bool SendMediaKey(string mediaKey) { MediaKeys.Add(mediaKey); return true; }
     }
 
     private sealed class FakeOverlayPresenter : IOverlayPresenter
@@ -1053,7 +1303,8 @@ public sealed class CoordinateAndOrchestratorTests
             IReadOnlyList<MistralMessage> messages,
             Action<string>? onTextDelta,
             CancellationToken ct,
-            string? reasoningEffort = "low")
+            string? reasoningEffort = "low",
+            string? baseUrlOverride = null)
         {
             CallCount++;
             LastMessages = messages;
@@ -1091,7 +1342,7 @@ public sealed class CoordinateAndOrchestratorTests
             return next;
         }
 
-        public Task<ConnectionCheckResult> VerifyConnectionAsync(string apiKey, string requestedModel, CancellationToken ct) =>
+        public Task<ConnectionCheckResult> VerifyConnectionAsync(string apiKey, string requestedModel, CancellationToken ct, string? baseUrlOverride = null) =>
             Task.FromResult(new ConnectionCheckResult(true, "Connected", 50, true));
     }
 

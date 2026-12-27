@@ -43,20 +43,55 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
         _baseUrl = baseUrl.TrimEnd('/');
     }
 
+    public static bool IsLocalEndpoint(string? baseUrl)
+    {
+        if (string.IsNullOrWhiteSpace(baseUrl) || !Uri.TryCreate(baseUrl, UriKind.Absolute, out Uri? uri))
+        {
+            return false;
+        }
+
+        return uri.IsLoopback ||
+               uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+               uri.Host.Equals("127.0.0.1", StringComparison.Ordinal);
+    }
+
+    public static bool IsMistralEndpoint(string? baseUrl) =>
+        string.IsNullOrWhiteSpace(baseUrl) ||
+        baseUrl.Contains("mistral.ai", StringComparison.OrdinalIgnoreCase);
+
+    private string ResolveBaseUrl(string? baseUrlOverride)
+    {
+        string raw = string.IsNullOrWhiteSpace(baseUrlOverride) ? _baseUrl : baseUrlOverride.Trim();
+        raw = raw.TrimEnd('/');
+        if (raw.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
+        {
+            raw = raw[..^3];
+        }
+
+        return raw;
+    }
+
     public async Task<ConnectionCheckResult> VerifyConnectionAsync(
         string apiKey,
         string requestedModel,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? baseUrlOverride = null)
     {
-        if (string.IsNullOrWhiteSpace(apiKey))
+        string effectiveBaseUrl = ResolveBaseUrl(baseUrlOverride);
+        bool isLocal = IsLocalEndpoint(effectiveBaseUrl);
+
+        if (string.IsNullOrWhiteSpace(apiKey) && !isLocal)
         {
-            return new ConnectionCheckResult(false, "No Mistral API key configured.", 0, false);
+            return new ConnectionCheckResult(false, "No API key configured.", 0, false);
         }
 
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/v1/models");
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey.Trim());
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{effectiveBaseUrl}/v1/models");
+            if (!string.IsNullOrWhiteSpace(apiKey))
+            {
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey.Trim());
+            }
 
             using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
             string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -94,13 +129,15 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
 
             string? recommended = hasModel
                 ? requestedModel
-                : RasenganSettings.AvailableVisionModels.FirstOrDefault(m => availableIds.Contains(m));
+                : IsMistralEndpoint(effectiveBaseUrl)
+                    ? RasenganSettings.AvailableVisionModels.FirstOrDefault(m => availableIds.Contains(m))
+                    : availableIds.FirstOrDefault();
 
             string summary = hasModel
                 ? $"Connected! {count} models available — '{requestedModel}' ready."
                 : recommended is not null
                     ? $"Connected ({count} models) — auto-switching to available '{recommended}'."
-                    : $"Connected ({count} models), but '{requestedModel}' was not listed; check your Mistral plan.";
+                    : $"Connected ({count} models), but '{requestedModel}' was not listed; check your model ID.";
 
             return new ConnectionCheckResult(true, summary, count, hasModel, RecommendedModel: recommended);
         }
@@ -117,23 +154,39 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
         IReadOnlyList<MistralMessage> messages,
         Action<string>? onTextDelta,
         CancellationToken ct,
-        string? reasoningEffort = "low")
+        string? reasoningEffort = "low",
+        string? baseUrlOverride = null)
     {
-        if (string.IsNullOrWhiteSpace(apiKey))
+        string effectiveBaseUrl = ResolveBaseUrl(baseUrlOverride);
+        bool isLocal = IsLocalEndpoint(effectiveBaseUrl);
+        bool isMistral = IsMistralEndpoint(effectiveBaseUrl);
+
+        if (string.IsNullOrWhiteSpace(apiKey) && !isLocal)
         {
-            throw new InvalidOperationException("Mistral API key is not configured.");
+            throw new InvalidOperationException("API key is not configured.");
         }
 
         string activeModel = model;
         for (int attempt = 0; attempt < 2; attempt++)
         {
-            JsonObject payload = BuildChatRequestPayload(activeModel, mode, messages, stream: true, reasoningEffort, out int attachedImageBytes);
+            JsonObject payload = BuildChatRequestPayload(
+                activeModel,
+                mode,
+                messages,
+                stream: true,
+                reasoningEffort,
+                out int attachedImageBytes,
+                allowReasoningEffort: isMistral);
             string jsonBody = payload.ToJsonString();
             int payloadBytes = Encoding.UTF8.GetByteCount(jsonBody);
 
             var sw = Stopwatch.StartNew();
-            using var request = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/chat/completions");
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey.Trim());
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"{effectiveBaseUrl}/v1/chat/completions");
+            if (!string.IsNullOrWhiteSpace(apiKey))
+            {
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey.Trim());
+            }
+
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
             request.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
 
@@ -153,8 +206,9 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
                 }
 
                 int codeNum = (int)response.StatusCode;
-                // Auto-fallback to mistral-small-latest if the user's Mistral tier doesn't have access to the requested model
+                // Auto-fallback to mistral-small-latest only on Mistral endpoint if tier doesn't have requested model
                 if (attempt == 0 &&
+                    isMistral &&
                     (codeNum == 404 || errBody.Contains("invalid_model", StringComparison.OrdinalIgnoreCase)) &&
                     !string.Equals(activeModel, "mistral-small-latest", StringComparison.OrdinalIgnoreCase))
                 {
@@ -184,7 +238,7 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
                 uploadAndHeadersMs).ConfigureAwait(false);
         }
 
-        throw new InvalidOperationException("Mistral API request failed after retry.");
+        throw new InvalidOperationException("API request failed after retry.");
     }
 
     public static JsonObject BuildChatRequestPayload(
@@ -193,7 +247,7 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
         IReadOnlyList<MistralMessage> messages,
         bool stream,
         string? reasoningEffort = "low") =>
-        BuildChatRequestPayload(model, mode, messages, stream, reasoningEffort, out _);
+        BuildChatRequestPayload(model, mode, messages, stream, reasoningEffort, out _, allowReasoningEffort: true);
 
     public static JsonObject BuildChatRequestPayload(
         string model,
@@ -201,7 +255,8 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
         IReadOnlyList<MistralMessage> messages,
         bool stream,
         string? reasoningEffort,
-        out int attachedImageBytes)
+        out int attachedImageBytes,
+        bool allowReasoningEffort = true)
     {
         List<MistralMessage> sanitized = EnsureBalancedToolHistory(messages);
         var msgArray = new JsonArray();
@@ -343,7 +398,7 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
 
         // Hybrid reasoning models (Mistral 5 Flash/Nano, Mistral Large 4) control temperature via reasoning_effort
         // and reject non-1.0 temperature values (HTTP 400 code 3051). Omit temperature for reasoning models.
-        if (SupportsReasoningEffort(model))
+        if (allowReasoningEffort && SupportsReasoningEffort(model))
         {
             string normalizedEffort = (reasoningEffort ?? "low").Trim().ToLowerInvariant() switch
             {
@@ -676,6 +731,7 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
             "scroll" => ActionKind.Scroll,
             "focus_window" => ActionKind.FocusWindow,
             "zoom_region" => ActionKind.ZoomRegion,
+            "look" => ActionKind.Look,
             "annotate" => ActionKind.Annotate,
             "clear_annotations" => ActionKind.ClearAnnotations,
             "wait" => ActionKind.Wait,
@@ -807,6 +863,7 @@ public sealed class MistralVisionAgentClient : IMistralVisionClient, IDisposable
         ActionKind.Scroll => "scroll",
         ActionKind.FocusWindow => "focus_window",
         ActionKind.ZoomRegion => "zoom_region",
+        ActionKind.Look => "look",
         ActionKind.Annotate => "annotate",
         ActionKind.ClearAnnotations => "clear_annotations",
         ActionKind.Wait => "wait",

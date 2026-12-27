@@ -94,15 +94,24 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
                 return forceKeyframe ? _lastFrame : null;
             }
 
-            (byte[] jpegBytes, int outW, int outH, ulong rawHash) = EncodeScaledJpeg(
-                rawBitmap,
-                Math.Clamp(maxDimension, 640, 2560),
-                Math.Clamp(jpegQuality, 45, 95),
-                monitor,
-                visualMarks,
-                cursorInfo);
-
+            int clampedMaxDim = Math.Clamp(maxDimension, 640, 2560);
+            int clampedQuality = Math.Clamp(jpegQuality, 45, 95);
             ulong marksFingerprint = visualMarks?.ComputeFingerprint() ?? 0UL;
+
+            double scale = Math.Min(1.0, clampedMaxDim / (double)Math.Max(rawBitmap.Width, rawBitmap.Height));
+            int targetW = Math.Max(1, (int)Math.Round(rawBitmap.Width * scale));
+            int targetH = Math.Max(1, (int)Math.Round(rawBitmap.Height * scale));
+
+            using var working = new Bitmap(targetW, targetH, PixelFormat.Format24bppRgb);
+            using Graphics g = Graphics.FromImage(working);
+            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+            g.CompositingQuality = CompositingQuality.HighSpeed;
+            g.SmoothingMode = SmoothingMode.None;
+            g.DrawImage(rawBitmap, 0, 0, targetW, targetH);
+
+            // Compute raw desktop pixel hash BEFORE drawing any overlays or encoding JPEG!
+            // If neither desktop pixels, UIA marks, nor cursor changed, skip ALL overlay drawing + JPEG encoding completely!
+            ulong rawHash = ComputeFastPerceptualHash(working);
             ulong compositeHash = CombineVisionHash(rawHash, marksFingerprint, cursorInfo);
 
             bool changed = forceKeyframe ||
@@ -114,16 +123,20 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
                 return _lastFrame;
             }
 
+            DrawVisionGroundingOverlay(g, targetW, targetH, monitor, visualMarks, cursorInfo);
+            byte[] jpegBytes = SaveJpegBytes(working, clampedQuality);
+
             _lastCompositeHash = compositeHash;
             _lastCursorInfo = cursorInfo;
             _lastFrame = new ScreenFrame(
                 JpegBytes: jpegBytes,
                 Monitor: monitor,
-                CapturedWidth: outW,
-                CapturedHeight: outH,
+                CapturedWidth: targetW,
+                CapturedHeight: targetH,
                 CapturedAtUtc: DateTimeOffset.UtcNow,
                 ContentHash: compositeHash,
-                IsKeyframe: forceKeyframe);
+                IsKeyframe: forceKeyframe,
+                RawPixelHash: rawHash);
 
             return _lastFrame;
         }
@@ -445,25 +458,31 @@ public sealed class DxgiScreenCapturer : IScreenCapturer
                         zoomGlobalBounds.Value.Bottom);
                 }
 
-                using var ms = new MemoryStream(64 * 1024);
-                if (_jpegCodec is not null)
-                {
-                    using var encoderParams = new EncoderParameters(1);
-                    encoderParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)jpegQuality);
-                    working.Save(ms, _jpegCodec, encoderParams);
-                }
-                else
-                {
-                    working.Save(ms, ImageFormat.Jpeg);
-                }
-
-                return (ms.ToArray(), targetW, targetH, rawHash);
+                byte[] bytes = SaveJpegBytes(working, jpegQuality);
+                return (bytes, targetW, targetH, rawHash);
             }
         }
         finally
         {
             working.Dispose();
         }
+    }
+
+    private byte[] SaveJpegBytes(Bitmap bitmap, int jpegQuality)
+    {
+        using var ms = new MemoryStream(64 * 1024);
+        if (_jpegCodec is not null)
+        {
+            using var encoderParams = new EncoderParameters(1);
+            encoderParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)jpegQuality);
+            bitmap.Save(ms, _jpegCodec, encoderParams);
+        }
+        else
+        {
+            bitmap.Save(ms, ImageFormat.Jpeg);
+        }
+
+        return ms.ToArray();
     }
 
     private static void DrawVisionGroundingOverlay(

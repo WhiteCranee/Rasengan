@@ -137,6 +137,45 @@ public sealed class JsonSettingsStore : ISettingsStore
                         dirty = true;
                     }
 
+                    // Schema v10 migration: Smart Text-First UIA Vision, Zero-Model Post-Action Verification, Multi-Provider support
+                    if (loaded.SettingsSchemaVersion < 10)
+                    {
+                        if (!json.Contains("\"SmartTextFirstVision\"", StringComparison.Ordinal))
+                        {
+                            loaded.SmartTextFirstVision = true;
+                        }
+
+                        if (!json.Contains("\"VerifyActionsBeforeDone\"", StringComparison.Ordinal))
+                        {
+                            loaded.VerifyActionsBeforeDone = true;
+                        }
+
+                        if (string.IsNullOrWhiteSpace(loaded.ProviderPreset))
+                        {
+                            loaded.ProviderPreset = "Mistral";
+                        }
+
+                        if (string.IsNullOrWhiteSpace(loaded.ApiBaseUrl))
+                        {
+                            loaded.ApiBaseUrl = "https://api.mistral.ai";
+                        }
+
+                        loaded.SettingsSchemaVersion = 10;
+                        dirty = true;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(loaded.ProviderPreset))
+                    {
+                        loaded.ProviderPreset = "Mistral";
+                        dirty = true;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(loaded.ApiBaseUrl))
+                    {
+                        loaded.ApiBaseUrl = "https://api.mistral.ai";
+                        dirty = true;
+                    }
+
                     if (string.IsNullOrWhiteSpace(loaded.WakePhrase))
                     {
                         loaded.WakePhrase = "activate";
